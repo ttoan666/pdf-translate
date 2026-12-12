@@ -3,7 +3,7 @@
 1. Mở Finder tại `~/pdf-translate/` và nhấp đúp **`Dịch tài liệu.app`**.
 2. Chọn 1 trong **2 chế độ miễn phí chính** trên thanh công cụ:
    - **SiliconFlow Free (Đám mây)**: dịch đám mây miễn phí, không cần khóa API (`pool_max_workers = 4`).
-   - **Dịch trên Mac (Ollama)**: dịch cục bộ 100% offline qua `http://127.0.0.1:11434/v1` với model chuyên dịch `translategemma:12b`, không giới hạn quota, mặc định `1` worker (tối đa `2`) tối ưu cho MacBook Air 16 GB không quạt.
+   - **Dịch trên Mac (Ollama, đang thử nghiệm)**: dịch cục bộ qua `http://127.0.0.1:11434/v1`. Tốc độ và khả năng nạp model tùy cấu hình máy. Nếu chưa rõ máy có đủ bộ nhớ, chọn `translategemma:4b` rồi bấm **Thử trước** với tệp nhỏ.
 3. **Kéo thả đồng thời cả `.pdf` lẫn `.epub`** vào cùng một hàng đợi (ứng dụng tự nhận diện định dạng `PDF` / `EPUB` để gọi engine tương ứng), chọn kiểu bản xuất rồi bấm **Dịch toàn bộ** (hoặc **Thử trước**).
 
 ## Dịch sách `.epub` (mặc định Song ngữ cho Apple Books)

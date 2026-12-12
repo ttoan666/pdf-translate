@@ -101,11 +101,13 @@ Dùng trình soạn thảo để tạo tệp `keys/api-rieng` chứa JSON dướ
 
 Chạy lệnh dịch đám mây ở trên với cấu hình mới. Bước `check-preset` chỉ cần cho nguồn SiliconFlow Free có sẵn.
 
-### Dịch trên máy bằng Ollama
+### Dùng Ollama cục bộ
+
+**Đang thử nghiệm.** Cùng một model có thể chạy với tốc độ khác nhau hoặc không đủ bộ nhớ trên một số máy. Khả năng chạy phụ thuộc vào RAM, CPU/GPU và dung lượng trống. Nếu chưa rõ cấu hình, thử `translategemma:4b` với một đoạn hoặc một tài liệu nhỏ trước. Có thể chọn API đám mây nếu Ollama không nạp được model hoặc dịch quá chậm.
 
 Trên macOS, Ollama dùng được với PDF và EPUB. Trên Ubuntu và WSL2, dùng Ollama cho EPUB và chọn nguồn đám mây khi dịch PDF. Chế độ PDF cục bộ dùng sandbox của macOS.
 
-Cài [Ollama](https://ollama.com/download) trên cùng môi trường chạy ứng dụng. Với WSL2, có thể cài Ollama bản Linux ngay trong Ubuntu. Mở ứng dụng Ollama hoặc chạy `ollama serve` trong Terminal riêng nếu dịch vụ chưa chạy. Sau đó tải model và dịch thử:
+Cài [Ollama](https://ollama.com/download) trên cùng môi trường chạy ứng dụng. Với WSL2, có thể cài Ollama bản Linux ngay trong Ubuntu. Mở ứng dụng Ollama hoặc chạy `ollama serve` trong Terminal riêng nếu dịch vụ chưa chạy. Ví dụ sau dùng model mặc định 12B. Nếu muốn thử 4B trước, làm theo cách chọn model ngay bên dưới.
 
 ```bash
 ollama pull translategemma:12b

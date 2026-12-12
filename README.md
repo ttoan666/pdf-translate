@@ -11,4 +11,6 @@ Dịch tài liệu sang tiếng Việt hoặc ngôn ngữ được model hỗ tr
 - **Bắt đầu** với [hướng dẫn cài đặt và lệnh dịch mẫu](HUONG_DAN_CAI_DAT.md).
 - **Dùng giao diện macOS** theo [hướng dẫn sử dụng](HUONG_DAN_SU_DUNG.md).
 
-PDF **Fast** là chế độ mặc định. PDF **Deep** dùng thêm OCR hoặc model hỗ trợ ảnh để đọc bố cục và công thức. Cả PDF và EPUB có thể dùng nguồn đám mây. Ollama chạy PDF và EPUB trên macOS, và chạy EPUB trên Ubuntu hoặc WSL2. Khi chọn API đám mây, nội dung cần dịch được gửi đến nhà cung cấp đã chọn.
+PDF **Fast** là chế độ mặc định. PDF **Deep** dùng thêm OCR hoặc model hỗ trợ ảnh để đọc bố cục và công thức. Cả PDF và EPUB có thể dùng nguồn đám mây. Khi chọn API đám mây, nội dung cần dịch được gửi đến nhà cung cấp đã chọn.
+
+**AI cục bộ qua Ollama đang thử nghiệm.** Khả năng chạy, tốc độ và dung lượng cần thiết tùy model, RAM, CPU/GPU và dung lượng trống của máy. Ollama hỗ trợ PDF và EPUB trên macOS, và EPUB trên Ubuntu hoặc WSL2. Xem [cách chọn model và dịch thử một tệp nhỏ](HUONG_DAN_CAI_DAT.md#dùng-ollama-cục-bộ).
