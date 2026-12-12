@@ -103,6 +103,8 @@ Chạy lệnh dịch đám mây ở trên với cấu hình mới. Bước `chec
 
 ### Dịch trên máy bằng Ollama
 
+Trên macOS, Ollama dùng được với PDF và EPUB. Trên Ubuntu và WSL2, dùng Ollama cho EPUB và chọn nguồn đám mây khi dịch PDF. Chế độ PDF cục bộ dùng sandbox của macOS.
+
 Cài [Ollama](https://ollama.com/download) trên cùng môi trường chạy ứng dụng. Với WSL2, có thể cài Ollama bản Linux ngay trong Ubuntu. Mở ứng dụng Ollama hoặc chạy `ollama serve` trong Terminal riêng nếu dịch vụ chưa chạy. Sau đó tải model và dịch thử:
 
 ```bash
@@ -110,7 +112,7 @@ ollama pull translategemma:12b
 .venv/bin/python batch_translate.py --file "./tai-lieu.pdf" --output-mode mono --stop ./logs/stop.request --route ollama --preview
 ```
 
-Model và tài nguyên dịch PDF có thể cần tải ở lần đầu. Bạn có thể chọn bản nhẹ hơn bằng cách tải `translategemma:4b` và đặt `"ollamaModel": "translategemma:4b"` trong `.app-state/settings.json` (thêm trường vào JSON hiện có, hoặc tạo tệp chứa `{"ollamaModel": "translategemma:4b"}`).
+Lệnh trên dùng PDF trên macOS. Trên Ubuntu hoặc WSL2, đổi `./tai-lieu.pdf` thành đường dẫn EPUB. Model và tài nguyên dịch PDF có thể cần tải ở lần đầu. Bạn có thể chọn bản nhẹ hơn bằng cách tải `translategemma:4b` và đặt `"ollamaModel": "translategemma:4b"` trong `.app-state/settings.json` (thêm trường vào JSON hiện có, hoặc tạo tệp chứa `{"ollamaModel": "translategemma:4b"}`).
 
 ### Dùng PDF Deep
 

@@ -1969,6 +1969,8 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
         return
     if mode not in MODES or (total_pdf_pages := pdf_pages(source)) < 1:
         raise TranslationIssue("Không đọc được PDF. Chọn lại tệp PDF đầy đủ và đã bỏ mật khẩu.")
+    if route == "ollama" and sys.platform != "darwin":
+        raise TranslationIssue("Dịch PDF qua Ollama cần sandbox của macOS. Trên Linux hoặc WSL2, hãy dùng --route cloud cho PDF.")
     output = root / "output"
     raw = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
     config = cli_config(raw, settings)

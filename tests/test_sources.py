@@ -3,6 +3,7 @@
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,7 @@ class SourceIntegration(unittest.TestCase):
             self.assertEqual(full["event"], "error")
             self.assertIn("Chưa có nguồn", full["message"])
 
+    @unittest.skipUnless(sys.platform == "darwin", "PDF through Ollama uses the macOS sandbox")
     def test_ollama_adapter_process_and_actual_pdf(self):
         self.assertEqual(DEFAULT_OLLAMA_MODEL, "translategemma:12b")
         with TemporaryDirectory() as temp, api(ollama=True) as (port, requests, _):
