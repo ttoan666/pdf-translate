@@ -1,0 +1,12 @@
+pdf2zh-next==2.10.2
+gradio==5.35.0
+huggingface-hub>=0.27,<1
+epub-translator
+beautifulsoup4
+ebooklib
+lxml
+markdown-it-py
+playwright==1.66.0
+httpx
+PyMuPDF
+tomlkit

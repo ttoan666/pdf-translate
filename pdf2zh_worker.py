@@ -1,0 +1,753 @@
+"""Adapt the installed 2.10.2 CLI to report API failures before BabelDOC can suppress them."""
+
+from collections import Counter
+from functools import wraps
+from contextlib import suppress
+from inspect import unwrap
+import json
+import os
+from pathlib import Path
+import re
+import time
+import unicodedata
+
+from engine_runtime import ApiFailure, RequestGate, fault_fields, is_code_listing, worker_event
+from pdf_layout_runtime import CITATION, COMPOUND_ACRONYM, MATH_TOKEN
+from pdf_diagnostics import append_record, segment_issue, segment_result, trace
+from translation_quality import language_issue
+
+ERROR_MARKER = "PDF_TRANSLATE_API_FAILURE="
+PLACEHOLDERS = re.compile(
+    r"\{\{(?:[^{}]|\{v\d+\})+\}\}|\{[\w]+\}|</?[A-Za-z][\w:-]*(?:\s[^<>]*)?>|%[sd]|\[\[[^\]]+\]\]"
+)
+INPUT_MARKER = "## Here is the input:"
+SINGLE_MARKER = "Now translate the following text:\n\n"
+PLAIN_MARKER = "NO notes. Input:\n\n"
+FORMULA_TOKEN = re.compile(r"\{v\d+\}")
+FORMULA_WORD = re.compile(r"[A-Za-zΑ-Ωα-ω]+")
+PROSE_CONNECTOR = re.compile(r"(?:\b(?:and|or|with|where|in|of|as|by|is|are|to)\b\s*)+", re.I)
+VI_PROMPT_VERSION = "v7-academic-control-captions"
+FORMULA_SCHEMA = "validated-formula-v3"
+STYLE_TAG = re.compile(r"</style>|<style\s+id=[\x27\x22]?(\d+)[\x27\x22]?>")
+TECHNICAL_VIETNAMESE = (
+    "Write very concise, natural academic Vietnamese for an IT, AI or engineering textbook, "
+    "keeping sentences tight (ideally 100–115% of the English length) so 2-column PDF layouts do not overflow or overlap. "
+    "Prefer short standard technical phrasing over wordy expansions (e.g., 'tuyến tính hóa vào–ra' instead of "
+    "'phép tuyến tính hóa đầu vào–đầu ra', 'động lực ngang' instead of 'động lực học theo phương ngang'). "
+    "Use the supplied glossary for matching concepts and prefer the longest matching phrase. "
+    "Keep unrelated senses distinct: an OS thread is 'luồng', an email thread is 'chuỗi email'. "
+    "Interpret kernel, index, class, token, embedding, attention and inference in their local context. "
+    "Keep technical acronyms and abbreviations (e.g., RL, CBF, CLF, QP, LLM, API, CNN, GPU) intact; "
+    "never repeatedly expand acronyms into long Vietnamese phrases. "
+    "Preserve line breaks (\\n) when the source paragraph contains a numbered or bulleted list (e.g., 1) 2) 3) or 1. 2. 3.). "
+    "Translate conjunctions in prose irrespective of capitalization: CPU and memory → CPU và bộ nhớ; "
+    "save or cancel → lưu hoặc hủy. In gate names, Boolean notation and code keep the operators: "
+    "AND gate → cổng AND; OR gate → cổng OR. Use concise cell and figure labels. "
+    "Use the authors’ notation and the terminology of the discipline, including reinforcement learning, control, "
+    "statistics and robotics. Preserve compound acronyms (CLF-CBF, CLF-QP), variables, equation numbers, "
+    "numeric citations (including lists and ranges), and every formula marker in the clause it describes. "
+    "Translate figure captions as concise prose, using Hình for Fig. or Figure and retaining the original number. "
+    "Translate 100% of prose into Vietnamese, including fragments before and after each equation: "
+    "'where {v0} is' means 'trong đó {v0} là', and 'with {v0} defined in (3)' means 'với {v0} được định nghĩa trong (3)'. "
+    "Never leave English prose or mix English clauses into Vietnamese, even on short lines or next to mathematical symbols. "
+    "Keep acronyms, proper names, mathematical symbols, identifiers and code. Preserve all facts and qualifications."
+)
+
+
+def ensure_newline_spacing(text: str) -> str:
+    """Keep a space before \\n so merged list items don't collapse like 'học.2)'."""
+    return re.sub(r"(?<!\s)\n", " \n", unicodedata.normalize("NFC", text))
+
+
+def check_segment(source, response, lang_in=None, lang_out=None):
+    lang_in = lang_in or os.environ.get("PDF2ZH_LANG_IN", "en")
+    lang_out = lang_out or os.environ.get("PDF2ZH_LANG_OUT", "vi")
+    if not isinstance(response, str) or not response.strip():
+        return "", "empty_translation"
+    expected = MATH_TOKEN.findall(source)
+    for token in set(expected):
+        spelling = r"\s*".join(map(re.escape, token))
+        response = re.sub(spelling, token, response, flags=re.IGNORECASE)
+    response = re.sub(r"\{\s*v\s*(\d+)\s*\}", r"{v\1}", response, flags=re.IGNORECASE)
+    styles = STYLE_TAG.findall(response)
+    balance = 0
+    valid = True
+    for identifier in styles:
+        balance += 1 if identifier else -1
+        valid &= balance >= 0
+    if (Counter(MATH_TOKEN.findall(response)) != Counter(expected)
+            or Counter(FORMULA_TOKEN.findall(response)) != Counter(FORMULA_TOKEN.findall(source))
+            or not valid or balance or Counter(styles) != Counter(STYLE_TAG.findall(source))):
+        return response, "invalid_placeholders"
+    source_citations = Counter(re.sub(r"\s+", "", item) for item in CITATION.findall(source))
+    response_citations = Counter(re.sub(r"\s+", "", item) for item in CITATION.findall(response))
+    if source_citations != response_citations:
+        return response, "changed_citation"
+    if Counter(COMPOUND_ACRONYM.findall(source)) - Counter(COMPOUND_ACRONYM.findall(response)):
+        return response, "changed_acronym"
+    error = None if keep_pdf_literal(source) else language_issue(source, response, lang_in, lang_out)
+    return ensure_newline_spacing(response), error
+
+
+def validate_segment(source: str, response: str, segment_id=None) -> str:
+    result, error = check_segment(source, response)
+    if error:
+        segment_issue(error, segment_id, source)
+        return source
+    return result
+
+
+def format_pdf_response(prompt: str, response: str) -> str:
+    if INPUT_MARKER in prompt:
+        try:
+            entries = json.loads(prompt.rpartition(INPUT_MARKER)[-1])
+            sources = {item["id"]: item["input"] for item in entries}
+        except (ValueError, TypeError, KeyError):
+            return response
+        raw = re.sub(r"^\s*`{3}(?:json)?\s*|\s*`{3}\s*$", "", response or "", flags=re.IGNORECASE)
+        try:
+            answers = json.loads(raw)
+        except ValueError:
+            answers = []
+        if not isinstance(answers, list):
+            answers = []
+        values = {}
+        repeated = set()
+        for answer in answers:
+            if not isinstance(answer, dict) or not isinstance(answer.get("id"), (str, int)):
+                continue
+            ident = answer["id"]
+            if ident in values:
+                repeated.add(ident)
+            values[ident] = answer.get("output")
+        output = []
+        for ident, source in sources.items():
+            text = values.get(ident)
+            if ident in repeated or not isinstance(text, str):
+                segment_issue("missing_or_duplicate_response_id", ident, source)
+                text = source
+            else:
+                text = validate_segment(source, text, ident)
+            output.append({"id": ident, "output": text})
+        return json.dumps(output, ensure_ascii=False)
+    for marker in (SINGLE_MARKER, PLAIN_MARKER):
+        _, found, source = prompt.rpartition(marker)
+        if found:
+            return validate_segment(source.strip(), response or "")
+    return ensure_newline_spacing(response) if isinstance(response, str) else response
+
+
+def keep_pdf_literal(text: str) -> bool:
+    if is_code_listing(text):
+        return True
+    # BabelDOC substitutes selected operators and parts of equations with {vN}.
+    # A short expression made of these placeholders and symbols has no prose to translate.
+    if len(text.strip()) > 100 or not FORMULA_TOKEN.search(text):
+        return False
+    parts = FORMULA_TOKEN.split(text)
+    if any(PROSE_CONNECTOR.fullmatch(part.strip(" ,.;:()")) for part in parts) or any(
+            re.search(r"\b(?:where|with|defined|denotes|given|such that)\b", part, re.I) for part in parts):
+        return False
+    if any(re.search(r"\w\s+\w", part) for part in parts):
+        return False
+    functions = {"sin", "cos", "tan", "log", "exp", "det", "min", "max", "mod"}
+    return all(len(word) <= 2 or word in functions for part in parts for word in FORMULA_WORD.findall(part))
+
+
+def translate_pdf_prompt(prompt: str, translate):
+    header, marker, payload = prompt.rpartition(INPUT_MARKER)
+    if marker:
+        try:
+            entries = json.loads(payload.strip())
+            preserved = {entry["id"]: entry["input"] for entry in entries if keep_pdf_literal(entry["input"])}
+        except (ValueError, TypeError, KeyError):
+            return translate(prompt)
+        if not preserved:
+            return translate(prompt)
+        pending = [entry for entry in entries if entry["id"] not in preserved]
+        outputs = {}
+        if pending:
+            response = translate(header + marker + "\n\n" + json.dumps(pending, ensure_ascii=False, indent=2))
+            try:
+                # Accept the same common fenced response shape as the upstream parser.
+                raw = re.sub(r"^\s*\x60{3}(?:json)?\s*|\s*\x60{3}\s*$", "", response, flags=re.IGNORECASE)
+                for entry in json.loads(raw):
+                    outputs.setdefault(entry["id"], []).append(entry["output"])
+            except (ValueError, TypeError, KeyError):
+                return response
+        outputs.update({ident: [value] for ident, value in preserved.items()})
+        return json.dumps([{"id": entry["id"], "output": value} for entry in entries
+                           for value in outputs.get(entry["id"], [])], ensure_ascii=False)
+
+    for marker in (SINGLE_MARKER, PLAIN_MARKER):
+        _, found, literal = prompt.rpartition(marker)
+        if found and keep_pdf_literal(literal):
+            return literal.strip()
+    return translate(prompt)
+
+
+def batch_answers(response, entries):
+    raw = re.sub(r"^\s*`{3}(?:json)?\s*|\s*`{3}\s*$", "", response or "", flags=re.IGNORECASE)
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        values = []
+    expected = [item["id"] for item in entries]
+    values = [value for value in values if isinstance(value, dict)
+              and isinstance(value.get("id"), (int, str))] if isinstance(values, list) else []
+    counts = Counter(value["id"] for value in values)
+    problems = []
+    ids = [value["id"] for value in values]
+    if any(key not in expected for key in ids):
+        problems.append("unexpected_response_id")
+    legitimate = [key for key in ids if key in expected and counts[key] == 1]
+    if legitimate != [key for key in expected if key in legitimate]:
+        problems.append("reordered_response")
+    translated = {value["id"]: value.get("output") for value in values if counts[value["id"]] == 1}
+    accepted, rejected = {}, {}
+    for item in entries:
+        key, source = item["id"], item["input"]
+        if counts[key] != 1:
+            rejected[key] = "missing_or_duplicate_response_id"
+            continue
+        text, error = check_segment(source, translated[key])
+        if error:
+            rejected[key] = error
+        else:
+            accepted[key] = text
+    return accepted, rejected, problems
+
+
+def audited_pdf_request(prompt, request):
+    """Retry only unresolved batch entries. Return safe text and cache admission."""
+    head, marker, raw = prompt.rpartition(INPUT_MARKER)
+    if marker:
+        try:
+            entries = json.loads(raw)
+            if not isinstance(entries, list) or any(not isinstance(e["input"], str) for e in entries):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError):
+            return request(prompt), False
+        literal = {e["id"]: e["input"] for e in entries if keep_pdf_literal(e["input"])}
+        pending = [e for e in entries if e["id"] not in literal]
+        accepted = dict(literal)
+        errors = {}
+        for attempt in range(2):
+            if not pending:
+                break
+            repair = ("Retry only the listed entries. Translate prose fully and keep each ID and placeholder.\n"
+                      if attempt else "")
+            payload = head + repair + marker + "\n" + json.dumps(pending, ensure_ascii=False)
+            good, errors, warnings = batch_answers(request(payload), pending)
+            for warning in warnings:
+                append_record(os.getenv("DICH_PDF_SUMMARY"), {"kind": "structure", "code": warning})
+                trace("response_structure_repaired", reason=warning)
+            accepted.update(good)
+            pending = [e for e in pending if e["id"] in errors]
+        for entry in pending:
+            key, source = entry["id"], entry["input"]
+            if errors[key] == "missing_or_duplicate_response_id":
+                continue
+            lang_out = os.environ.get("PDF2ZH_LANG_OUT", "vi")
+            language_rules = TECHNICAL_VIETNAMESE if lang_out.strip().lower() == "vi" else (
+                f"Translate from {os.environ.get('PDF2ZH_LANG_IN', 'en')} to {lang_out}."
+            )
+            repair = ("Repair one segment. Return only its translated prose, with no JSON or commentary. "
+                      f"Previous validation failed with: {errors[key]}. "
+                      "Translate all prose, including English fragments next to equations. "
+                      "Preserve every formula token, style delimiter, numeric citation and compound acronym.\n\n")
+            text, error = check_segment(source, request(language_rules + "\n\n" + repair + SINGLE_MARKER + source))
+            if error:
+                errors[key] = error
+            else:
+                accepted[key] = text
+                del errors[key]
+        for entry in entries:
+            key, source = entry["id"], entry["input"]
+            result = "skipped" if key in literal else "unresolved" if key in errors else "translated"
+            if result == "unresolved":
+                segment_issue(errors[key], key, source)
+            segment_result(result, key, source, accepted.get(key))
+        output = [{"id": e["id"], "output": accepted.get(e["id"], e["input"])} for e in entries]
+        return json.dumps(output, ensure_ascii=False), not errors
+    for marker in (SINGLE_MARKER, PLAIN_MARKER):
+        prefix, found, source = prompt.rpartition(marker)
+        if not found:
+            continue
+        source = source.strip()
+        if keep_pdf_literal(source):
+            segment_result("skipped", None, source, source)
+            return source, True
+        for attempt in range(2):
+            payload = (prefix + f"Previous validation failed: {error}. "
+                       "Translate all prose; keep every formula and placeholder once.\n" + marker + source
+                       if attempt else prompt)
+            text, error = check_segment(source, request(payload))
+            if not error:
+                segment_result("translated", None, source, text)
+                return text, True
+        segment_issue(error, None, source)
+        segment_result("unresolved", None, source, None)
+        return source, False
+    return request(prompt), False
+
+
+def install_pdf_literal_protection():
+    from pdf2zh_next.translator.base_translator import BaseTranslator
+
+    original_translate = BaseTranslator.translate
+    original_llm_translate = BaseTranslator.llm_translate
+
+    def cached(self, key, original, request, ignore_cache):
+        if not (self.ignore_cache or ignore_cache):
+            with suppress(Exception):
+                value = self.cache.get(key)
+                if value is not None:
+                    self.translate_call_count += 1
+                    self.translate_cache_call_count += 1
+                    trace("validated_cache_hit", source=original)
+                    # Re-run accounting on valid cached values without a provider call.
+                    return request(lambda _: value)[0]
+        response, valid = request(None)
+        if valid and not (self.ignore_cache or ignore_cache):
+            self.cache.set(key, response)
+        return response
+
+    @wraps(original_translate)
+    def translate(self, text, ignore_cache=False, rate_limit_params=None):
+        if not isinstance(text, str):
+            return original_translate(self, text, ignore_cache, rate_limit_params)
+        def classify(hit):
+            if keep_pdf_literal(text):
+                segment_result("skipped", None, text, text)
+                return text, True
+            for _ in range(2):
+                candidate = hit(text) if hit else original_translate(self, text, True, rate_limit_params)
+                result, error = check_segment(text, candidate)
+                if not error:
+                    segment_result("translated", None, text, result)
+                    return result, True
+            segment_issue(error, None, text)
+            segment_result("unresolved", None, text, None)
+            return text, False
+        return cached(self, "QA:text:" + text, text, classify, ignore_cache)
+
+    @wraps(original_llm_translate)
+    def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
+        if not isinstance(text, str):
+            return original_llm_translate(self, text, ignore_cache, rate_limit_params)
+        is_vi = os.environ.get("PDF2ZH_LANG_OUT", "vi").strip().lower() == "vi"
+        marked = any(marker in text for marker in (INPUT_MARKER, SINGLE_MARKER, PLAIN_MARKER))
+
+        def request(prompt):
+            if marked and is_vi:
+                prompt = TECHNICAL_VIETNAMESE + "\n\n" + prompt
+            if MATH_TOKEN.search(prompt):
+                prompt = "Keep each ZXM…Q token intact as one inline equation. Do not duplicate it.\n\n" + prompt
+            return original_llm_translate(self, prompt, True, rate_limit_params)
+
+        if not marked:
+            return original_llm_translate(self, text, ignore_cache, rate_limit_params)
+        result = cached(self, "QA:llm:" + text, text,
+                        lambda hit: audited_pdf_request(text, hit or request), ignore_cache)
+        trace("restored_response", prompt=text, response=result or "")
+        return result
+
+    BaseTranslator.translate = translate
+    BaseTranslator.llm_translate = llm_translate
+
+
+def glossary_rows(header):
+    return [(source.strip(), target.strip()) for source, target in re.findall(
+        r"^\|([^|\n]+)\|([^|\n]+)\|\s*$", header, flags=re.MULTILINE,
+    ) if source.strip() != "Source Term" and not re.fullmatch(r"[- :]+", source)]
+
+
+def adapt_segments(prompt, translate):
+    header, marker, payload = prompt.rpartition(INPUT_MARKER)
+    if marker:
+        entries = json.loads(payload.strip())
+        glossary = glossary_rows(header)
+        return json.dumps([{"id": entry["id"], "output": translate(entry["input"], glossary)}
+                           for entry in entries], ensure_ascii=False)
+    header, separator, text = prompt.rpartition(SINGLE_MARKER)
+    if separator:
+        return translate(text, glossary_rows(header))
+    _, separator, text = prompt.partition(PLAIN_MARKER)
+    return translate(text if separator else prompt, [])
+
+
+def normalize_placeholders(source_text, translated_text):
+    # Repair whitespace accidentally inserted inside {v1} or {{TOKEN_NAME}} by MT models.
+    fixed = re.sub(r"\{\s*(v\d+)\s*\}", r"{\1}", translated_text)
+    for token in re.findall(r"\{\{[^{}]+\}\}", source_text):
+        inner = token[2:-2].strip()
+        if inner:
+            spaced = r"\{\{\s*" + r"\s*".join(map(re.escape, inner)) + r"\s*\}\}"
+            fixed = re.sub(spaced, lambda _, t=token: t, fixed)
+    return fixed
+
+
+LANGUAGE_NAMES = {
+    "en": "English (en)",
+    "auto": "the source language",
+    "ja": "Japanese (ja)",
+    "zh": "Chinese (zh)",
+    "vi": "Vietnamese (vi)",
+    "fr": "French (fr)",
+    "de": "German (de)",
+}
+
+
+def translation_request(text, glossary, lang_in="en", lang_out="vi"):
+    # TranslateGemma accepts a single translation turn. Carry exact glossary terms
+    # through the turn as identifiers, then restore the desired target terms.
+    terms = {source.casefold(): target for source, target in glossary if source and target}
+    protected = {}
+    if terms:
+        tokens = "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+        pattern = re.compile(r"(?<!\w)(?:" + tokens + r")(?!\w)", re.IGNORECASE)
+
+        def protect(match):
+            target = terms.get(match[0].casefold())
+            if target is None:
+                return match[0]
+            mark = f"ZXQTERM{len(protected)}QXZ"
+            while mark in text:
+                mark += "X"
+            protected[mark] = target
+            return mark
+
+        text = "".join(part if PLACEHOLDERS.fullmatch(part) else pattern.sub(protect, part)
+                       for part in re.split(f"({PLACEHOLDERS.pattern})", text))
+    src_code = (lang_in or "en").strip().lower()
+    tgt_code = (lang_out or "vi").strip().lower()
+    if src_code == "en" and tgt_code == "vi":
+        return (
+            "You are a professional English (en) to Vietnamese (vi) translator. "
+            "Your goal is to accurately convey the meaning and nuances of the original English text "
+            "while adhering to Vietnamese grammar, vocabulary, and cultural sensitivities.\n"
+            "Produce only the Vietnamese translation, without any additional explanations or commentary. "
+            + TECHNICAL_VIETNAMESE + "\n"
+            "Please translate the following English text into Vietnamese:\n\n\n" + text,
+            protected,
+        )
+    src_label = LANGUAGE_NAMES.get(src_code, src_code)
+    tgt_label = LANGUAGE_NAMES.get(tgt_code, tgt_code)
+    extra_rules = (TECHNICAL_VIETNAMESE + "\n") if tgt_code == "vi" else ""
+    return (
+        f"You are a professional {src_label} to {tgt_label} translator. "
+        f"Accurately convey the meaning and nuances of the original text in natural {tgt_label}.\n"
+        f"Produce only the {tgt_label} translation, without any additional explanations or commentary. "
+        + extra_rules
+        + f"Please translate the following text into {tgt_label}:\n\n\n" + text,
+        protected,
+    )
+
+
+def classify_api_error(status, body):
+    # Test for permanent quota signals before falling back to the HTTP status.
+    info = json.dumps(body, ensure_ascii=False).lower()
+    if status == 402 or re.search(
+        r"insufficient[_ -](?:quota|balance|credits|funds)|out of credits|"
+        r"(?:balance|credits|funds) (?:is |are )?(?:depleted|exhausted|too low)|"
+        r"billing[_ -](?:hard[_ -]limit|not[_ -]active)|hard.limit.reached|"
+        r"(?:spend|spending) (?:cap|limit)|limit:\s*0\b|"
+        r"per[_ -]?day|\bdaily\b|\brpd\b",
+        info,
+    ) and status in (400, 403, 429):
+        return "quota"
+    if status in (403, 412):
+        return "access"
+    if status == 401 or re.search(
+        r"invalid[_ -]api[_ -]key|api[_ -]key[_ -]invalid|api key not valid|"
+        r"incorrect api key|api key (?:expired|was reported as leaked)",
+        info,
+    ):
+        return "auth"
+    if status == 413 or re.search(
+        r"context[_ -]length|context window|context limit|too many (?:input )?tokens|"
+        r"(?:input|prompt).{0,45}(?:too long|exceeds|token limit)|"
+        r"maximum (?:input |prompt )?tokens",
+        info,
+    ):
+        return "context"
+    if status is None or status in (408, 429) or 500 <= status < 600:
+        return "temporary"
+    return "request"
+
+
+def install_api_monitor():
+    import httpx
+    import openai
+    from threading import Lock
+    from pdf2zh_next.translator.translator_impl.openai import OpenAITranslator
+
+    kind = os.environ.get("DICH_PDF_ENGINE", "openai")
+    stop = os.environ.get("DICH_STOP")
+    gate = RequestGate(
+        Path(stop) if stop else None,
+        int(os.environ.get("DICH_QPS", "4")), int(os.environ.get("DICH_CONCURRENCY", "4")),
+        worker_event,
+        abandoned=lambda: os.getppid() == 1,
+    )
+    failed = False
+    lock = Lock()
+
+    def report(reason):
+        fault = reason if isinstance(reason, ApiFailure) else ApiFailure(reason)
+        nonlocal failed
+        with lock:
+            if not failed:
+                failed = True
+                worker_event("api_failure", **fault_fields(fault))
+        # BabelDOC can suppress a worker error, so the parent also consumes the marker.
+        raise RuntimeError(f"API failure ({fault.kind})") from None
+
+    if kind == "siliconflow":
+        from pdf2zh_next.translator.translator_impl.siliconflowfree import (
+            ServerNotAvailableError, SiliconFlowFreeTranslator,
+        )
+        original_init = SiliconFlowFreeTranslator.__init__
+        original_translate = unwrap(SiliconFlowFreeTranslator.do_llm_translate)
+
+        def check_response(response):
+            if response.is_error:
+                response.read()
+                failure = ApiFailure.from_response(
+                    classify_api_error(response.status_code, response.text),
+                    response.status_code, response.headers,
+                )
+                raise SiliconResponseError(failure)
+
+        class SiliconResponseError(Exception):
+            pass
+
+        def silicon_init(self, settings, rate_limiter):
+            try:
+                original_init(self, settings, rate_limiter)
+            except ServerNotAvailableError:
+                report("temporary")
+            qps = settings.translation.qps
+            if rate_limiter is not None:
+                rate_limiter.set_max_qps(qps)
+            self.pdf2zh_next_recommended_qps = qps
+            self.pdf2zh_next_recommended_pool_max_workers = settings.translation.pool_max_workers
+            if os.environ.get("PDF2ZH_LANG_OUT", "vi").strip().lower() == "vi":
+                self.add_cache_impact_parameters("vi_prompt", VI_PROMPT_VERSION)
+            self.add_cache_impact_parameters("formula_schema", FORMULA_SCHEMA)
+            self.client.event_hooks["response"].append(check_response)
+
+        @wraps(original_translate)
+        def silicon_translate(self, text, rate_limit_params=None):
+            if failed:
+                raise RuntimeError("API attempt already failed")
+            started = gate.begin(len(text or ""))
+            try:
+                trace("api_request", prompt=text)
+                result = original_translate(self, text, rate_limit_params)
+                trace("api_response", content=result or "")
+            except SiliconResponseError as error:
+                failure = error.args[0]
+            except httpx.RequestError as error:
+                failure = ApiFailure.from_error("temporary", error)
+            except (ValueError, KeyError):
+                failure = ApiFailure("content")
+            except BaseException:
+                gate.end(started, failure=ApiFailure("local"))
+                raise
+            else:
+                gate.end(started, status=200)
+                return result
+            gate.end(started, failure=failure)
+            report(failure)
+
+        SiliconFlowFreeTranslator.__init__ = silicon_init
+        SiliconFlowFreeTranslator.do_llm_translate = silicon_translate
+        return
+
+    original_init = OpenAITranslator.__init__
+
+    def monitored_init(self, settings, rate_limiter):
+        original_init(self, settings, rate_limiter)
+        self.client.max_retries = 0
+        self.add_cache_impact_parameters("base_url", str(self.client.base_url))
+        self.add_cache_impact_parameters("formula_schema", FORMULA_SCHEMA)
+        if os.environ.get("PDF2ZH_LANG_OUT", "vi").strip().lower() == "vi":
+            self.add_cache_impact_parameters("vi_prompt", VI_PROMPT_VERSION)
+        completions = self.client.chat.completions
+        original_create = completions.create
+
+        def create(*args, **kwargs):
+            if failed:
+                raise RuntimeError("API attempt already failed")
+            characters = sum(len(m.get("content") or "") for m in kwargs.get("messages", []))
+            started = gate.begin(characters)
+            try:
+                for message in kwargs.get("messages", []):
+                    if isinstance(message.get("content"), str):
+                        trace("api_request", role=message.get("role"), content=message["content"])
+                response = original_create(*args, **kwargs)
+                if response.choices:
+                    trace("api_response", content=response.choices[0].message.content or "")
+            except (openai.APIStatusError, openai.APIConnectionError) as error:
+                failure = ApiFailure.from_error(
+                    classify_api_error(getattr(error, "status_code", None), error.body), error,
+                )
+            except BaseException:
+                gate.end(started, failure=ApiFailure("local"))
+                raise
+            else:
+                if response.choices and (response.choices[0].message.content or "").strip():
+                    gate.end(started, response=response, status=200)
+                    return response
+                failure = ApiFailure("content", status=200, cause="empty_completion")
+            gate.end(started, failure=failure)
+            report(failure)
+
+        def adapt(*args, **kwargs):
+            prompt = kwargs["messages"][-1]["content"]
+            sent = 0
+            response = None
+
+            def translate(text, glossary):
+                nonlocal sent, response
+                if not text or not text.strip():
+                    return text
+                # Pure numbers/symbols without alphabetic letters need no translation.
+                stripped_ph = PLACEHOLDERS.sub("", text)
+                if not re.search(r"[^\W\d_]", stripped_ph, flags=re.UNICODE):
+                    if response is None:
+                        # Ensure at least one real completion response object exists when needed.
+                        pass
+                    else:
+                        return text
+                if sent and rate_limiter is not None:
+                    rate_limiter.wait()
+                sent += 1
+                lang_in = os.environ.get("PDF2ZH_LANG_IN", "en")
+                lang_out = os.environ.get("PDF2ZH_LANG_OUT", "vi")
+                message, protected = translation_request(text, glossary, lang_in=lang_in, lang_out=lang_out)
+                response = create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": message}],
+                    temperature=0,
+                )
+                if not response.choices or not response.choices[0].message.content:
+                    report("content")
+                output = response.choices[0].message.content.strip()
+                if not output:
+                    report("content")
+                for mark, target in protected.items():
+                    output = re.sub(re.escape(mark), lambda _: target, output, flags=re.IGNORECASE)
+                # Strip any residual marker wrapper rather than crashing an entire chapter.
+                output = re.sub(r"ZXQTERM\d+X*QXZ", "", output, flags=re.IGNORECASE)
+                output = normalize_placeholders(text, output)
+                return output
+
+            try:
+                result = adapt_segments(prompt, translate)
+            except (ValueError, TypeError, KeyError):
+                report("content")
+            if response is None:
+                # Edge case: batch contained only empty strings
+                response = create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": "Hello"}],
+                    temperature=0,
+                )
+            response.choices[0].message.content = result
+            return response
+
+        if kind == "ollama":
+            self.add_cache_impact_parameters("adapter", "ollama-2")
+            completions.create = adapt
+        else:
+            completions.create = create
+
+    OpenAITranslator.__init__ = monitored_init
+
+
+async def translate_with_events(settings, ignore_error=False):
+    import asyncio
+    from contextlib import aclosing, suppress
+    from pdf2zh_next.high_level import do_translate_async_stream
+
+    files = list(settings.basic.input_files)
+    settings.basic.input_files = set()
+    stop = os.environ.get("DICH_STOP")
+    stop = Path(stop) if stop else None
+    parent_pid = int(os.environ.get("DICH_PARENT_PID", "0"))
+
+    current_stage = ""
+
+    async def translate(file):
+        nonlocal current_stage
+        last_emit = 0.0
+        async with aclosing(do_translate_async_stream(settings, file)) as events:
+            async for event in events:
+                kind = event["type"]
+                if kind.startswith("progress_"):
+                    current_stage = event.get("stage") or ""
+                    now = time.monotonic()
+                    if kind != "progress_update" or now - last_emit >= 0.35:
+                        last_emit = now
+                        worker_event("engine_stage", stage=event.get("stage"),
+                                     stage_current=event.get("stage_current"),
+                                     stage_total=event.get("stage_total"))
+                elif kind == "finish":
+                    worker_event("engine_finished")
+                    return
+                elif kind == "error":
+                    worker_event("engine_error", cause=event.get("error_type", "PDFError"))
+                    return
+        worker_event("engine_error", cause="missing_result")
+
+    async def watch():
+        while not ((stop and stop.exists()) or (parent_pid and os.getppid() != parent_pid)):
+            await asyncio.sleep(0.1)
+        cancel = stop and stop.exists() and stop.stat().st_size > 0
+        if not cancel and (not parent_pid or os.getppid() == parent_pid):
+            # Translation may have responses to commit. Layout can stop at its next cancellation check.
+            network_stage = current_stage in ("Automatic Term Extraction", "Translate Paragraphs")
+            await asyncio.sleep(5 if network_stage else 0.3)
+
+    for file in files:
+        translation = asyncio.create_task(translate(file))
+        watcher = asyncio.create_task(watch())
+        done, _ = await asyncio.wait((translation, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if translation in done:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
+            try:
+                await translation
+            except Exception as error:
+                worker_event("engine_error", cause=type(error).__name__)
+        else:
+            translation.cancel()
+            with suppress(asyncio.CancelledError):
+                await translation
+            worker_event("engine_stopped")
+            return 0
+    return 0
+
+
+# macOS spawns a fresh Python process for the upstream translation worker.
+if __name__ in ("__main__", "__mp_main__"):
+    from pdf_layout_runtime import install_layout_runtime
+
+    install_layout_runtime()
+    install_pdf_literal_protection()
+    install_api_monitor()
+
+if __name__ == "__main__":
+    import sys
+    import pdf2zh_next.main as upstream
+
+    if upstream.__version__ != "2.10.2":
+        sys.exit("Batch yêu cầu pdf2zh_next 2.10.2.")
+    # Batch uses its own explicit project settings and provider selection.
+    upstream.ConfigManager._default_config_file_path = Path(sys.argv[sys.argv.index("--config-file") + 1])
+    upstream.do_translate_file_async = translate_with_events
+    upstream.cli()

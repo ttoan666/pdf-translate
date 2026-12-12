@@ -1,0 +1,31 @@
+openaicompatible = true
+
+[translation]
+lang_in = "en"
+lang_out = "vi"
+output = "output"
+glossaries = "glossary.csv"
+no_auto_extract_glossary = true
+qps = 4
+pool_max_workers = 4
+primary_font_family = "serif"
+
+[pdf]
+disable_rich_text_translate = true
+translate_table_text = true
+max_pages_per_part = 50
+
+[gui_settings]
+disable_config_auto_save = true
+
+[openaicompatible_detail]
+openai_compatible_base_url = "http://127.0.0.1:11434/v1"
+openai_compatible_model = "translategemma:12b"
+openai_compatible_api_key = ""
+
+[pdf_deep]
+default_engine = "fast"
+parser = "vision"
+parse_provider = ""
+render_dpi = 160
+max_qa_retries = 2

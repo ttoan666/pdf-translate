@@ -1,0 +1,150 @@
+source,target,tgt_lng
+Transformer,Transformer,vi
+Self-Attention,Self-Attention,vi
+Cross-Attention,Cross-Attention,vi
+Multi-Head Attention,Multi-Head Attention,vi
+Backpropagation,lan truyền ngược,vi
+Gradient Descent,hạ gradient,vi
+Stochastic Gradient Descent,Stochastic Gradient Descent,vi
+Tokenizer,Tokenizer,vi
+Framework,Framework,vi
+Pointer,con trỏ,vi
+Mutex,Mutex,vi
+Deadlock,khóa chết,vi
+Compiler,trình biên dịch,vi
+Runtime,Runtime,vi
+Pipeline,Pipeline,vi
+Dataset,Dataset,vi
+DataLoader,DataLoader,vi
+Batch Normalization,Batch Normalization,vi
+Layer Normalization,Layer Normalization,vi
+Dropout,Dropout,vi
+Softmax,Softmax,vi
+ReLU,ReLU,vi
+GELU,GELU,vi
+Sigmoid,Sigmoid,vi
+Loss Function,hàm mất mát,vi
+Cross-Entropy,Cross-Entropy,vi
+Regularization,Regularization,vi
+Overfitting,quá khớp,vi
+Underfitting,Underfitting,vi
+Fine-tuning,tinh chỉnh,vi
+Pretraining,Pretraining,vi
+Prompt,Prompt,vi
+Context Window,Context Window,vi
+Positional Encoding,Positional Encoding,vi
+Residual Connection,Residual Connection,vi
+Feedforward Network,Feedforward Network,vi
+Learning Rate,Learning Rate,vi
+Checkpoint,Checkpoint,vi
+Tensor,Tensor,vi
+Vector Database,Vector Database,vi
+RAG,RAG,vi
+LoRA,LoRA,vi
+Quantization,Quantization,vi
+Backbone,Backbone,vi
+Logit,Logit,vi
+Top-k,Top-k,vi
+Top-p,Top-p,vi
+Beam Search,Beam Search,vi
+Diffusion Model,Diffusion Model,vi
+Autoencoder,Autoencoder,vi
+GAN,GAN,vi
+CNN,CNN,vi
+RNN,RNN,vi
+LSTM,LSTM,vi
+LLM,LLM,vi
+GPU,GPU,vi
+CUDA,CUDA,vi
+API,API,vi
+SDK,SDK,vi
+Bytecode,Bytecode,vi
+Stack,Stack,vi
+Heap,Heap,vi
+Cache,Cache,vi
+Garbage Collector,Garbage Collector,vi
+Race Condition,điều kiện tranh chấp,vi
+Semaphore,Semaphore,vi
+Event Loop,Event Loop,vi
+Coroutine,Coroutine,vi
+Socket,Socket,vi
+Endpoint,Endpoint,vi
+HTTP,HTTP,vi
+RPC,RPC,vi
+Microservice,Microservice,vi
+Container,Container,vi
+Docker,Docker,vi
+Kubernetes,Kubernetes,vi
+Git,Git,vi
+Commit,Commit,vi
+Branch,Branch,vi
+Merge Request,Merge Request,vi
+CI/CD,CI/CD,vi
+SQL,SQL,vi
+NoSQL,NoSQL,vi
+Sharding,Sharding,vi
+Replication,Replication,vi
+Load Balancer,bộ cân bằng tải,vi
+TCP,TCP,vi
+DNS,DNS,vi
+TLS,TLS,vi
+JSON,JSON,vi
+YAML,YAML,vi
+Markdown,Markdown,vi
+Big-O,Big-O,vi
+Hash Table,Hash Table,vi
+Bloom Filter,Bloom Filter,vi
+MapReduce,MapReduce,vi
+Spark,Spark,vi
+PyTorch,PyTorch,vi
+TensorFlow,TensorFlow,vi
+NumPy,NumPy,vi
+pandas,pandas,vi
+scikit-learn,scikit-learn,vi
+ONNX,ONNX,vi
+Jupyter,Jupyter,vi
+Training Loop,Training Loop,vi
+Model Serving,Model Serving,vi
+Optimizer,Optimizer,vi
+Adam,Adam,vi
+AdamW,AdamW,vi
+Precision,Precision,vi
+Recall,Recall,vi
+F1 Score,F1 Score,vi
+ROC AUC,ROC AUC,vi
+AND gate,cổng AND,vi
+OR gate,cổng OR,vi
+NOT gate,cổng NOT,vi
+XOR gate,cổng XOR,vi
+NAND gate,cổng NAND,vi
+NOR gate,cổng NOR,vi
+logic gate,cổng logic,vi
+two’s complement,mã bù hai,vi
+two's complement,mã bù hai,vi
+sign-magnitude,biểu diễn dấu–độ lớn,vi
+sign/magnitude,biểu diễn dấu–độ lớn,vi
+sign bit,bit dấu,vi
+overflow,tràn số,vi
+training set,tập huấn luyện,vi
+ResNet,ResNet,vi
+thread pool,nhóm luồng,vi
+email thread,chuỗi email,vi
+number line,trục số,vi
+reinforcement learning,học tăng cường,vi
+safe reinforcement learning,học tăng cường an toàn,vi
+control Lyapunov function,hàm Lyapunov điều khiển,vi
+control barrier function,hàm rào điều khiển,vi
+quadratic program,bài toán quy hoạch bậc hai,vi
+quadratic programming,quy hoạch bậc hai,vi
+safe set,tập an toàn,vi
+forward invariance,tính bất biến tiến,vi
+relative degree,bậc tương đối,vi
+control-affine system,hệ affine theo điều khiển,vi
+closed-loop system,hệ vòng kín,vi
+nominal controller,bộ điều khiển danh định,vi
+safety filter,bộ lọc an toàn,vi
+reward function,hàm phần thưởng,vi
+value function,hàm giá trị,vi
+action space,không gian hành động,vi
+state space,không gian trạng thái,vi
+underactuated bipedal robot,robot hai chân thiếu dẫn động,vi

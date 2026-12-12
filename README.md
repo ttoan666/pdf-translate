@@ -1,0 +1,14 @@
+# Dịch tài liệu PDF và EPUB
+
+Dịch tài liệu sang tiếng Việt hoặc ngôn ngữ được model hỗ trợ. Có thể xuất bản đơn ngữ hoặc song ngữ. Với tài liệu dài, ứng dụng lưu kết quả theo từng phần để tiếp tục sau khi dừng.
+
+| Hệ điều hành | Cách chạy |
+| --- | --- |
+| macOS 13+ | Ứng dụng Finder hoặc dòng lệnh |
+| Ubuntu 22.04/24.04 | Dòng lệnh |
+| Windows 10/11 | Dòng lệnh trong Ubuntu trên WSL2 |
+
+- **Bắt đầu** với [hướng dẫn cài đặt và lệnh dịch mẫu](HUONG_DAN_CAI_DAT.md).
+- **Dùng giao diện macOS** theo [hướng dẫn sử dụng](HUONG_DAN_SU_DUNG.md).
+
+PDF **Fast** là chế độ mặc định. PDF **Deep** dùng thêm OCR hoặc model hỗ trợ ảnh để đọc bố cục và công thức. Cả PDF và EPUB có thể dùng nguồn đám mây hoặc Ollama chạy trên máy. Khi chọn API đám mây, nội dung cần dịch được gửi đến nhà cung cấp đã chọn.
