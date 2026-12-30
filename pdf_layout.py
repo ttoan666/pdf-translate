@@ -5,7 +5,8 @@ import re
 
 import pymupdf
 
-from pdf_layout_runtime import InlineFormula, figure_boxes, formula_token, inline_formula_parts, line_rows, restore_citation_links
+from pdf_layout_runtime import (INLINE_EQUATION, MATH_FACE, MATH_TOKEN, InlineFormula, figure_boxes,
+                                formula_token, inline_formula_parts, line_rows, restore_citation_links)
 
 from pdf_quality import columns
 
@@ -120,14 +121,96 @@ def apply_text_redactions(page):
                           graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
 
 
-def prepare_pdf(source, prepared, stop=None):
+def mask_plain_equations(page, blockers, font, allocate, values):
+    """Rewrite complete, single-column prose blocks in their original line order.
+
+    Redacting just the equation line appends it after the rest of the paragraph
+    in a PDF's drawing order. BabelDOC would then translate two broken sentences.
+    """
+    from engine_runtime import is_code_listing
+
+    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
+    unsupported = pymupdf.TEXT_FONT_MONOSPACED | pymupdf.TEXT_FONT_SUPERSCRIPT
+    occupied = [pymupdf.Rect(line["bbox"]) for b in blocks for line in b.get("lines", ())]
+    protected = blockers + [link["from"] for link in page.get_links()]
+    for block in blocks:
+        lines = block.get("lines", ())
+        texts = ["".join(s["text"] for s in line["spans"]) for line in lines]
+        if not any(INLINE_EQUATION.search(text) for text in texts):
+            continue
+        if any(is_code_listing(text) or "://" in text or "`" in text or not text.strip()
+               or (INLINE_EQUATION.search(text) and not re.search(r"[^\W\d_]{3,}", INLINE_EQUATION.sub(" ", text)))
+               for text in texts):
+            continue
+        first = lines[0]["spans"][0]
+        rows = []
+        previous = None
+        for line, text in zip(lines, texts, strict=True):
+            box = pymupdf.Rect(line["bbox"])
+            span = line["spans"][0]
+            size, baseline = span["size"], span["origin"][1]
+            if (line["dir"] != (1, 0) or not page.rect.contains(box)
+                    or any(box.intersects(other) for other in protected)
+                    or abs(size - first["size"]) > .5
+                    or abs(span["origin"][0] - first["origin"][0]) > size * 2.5
+                    or previous is not None and not size * .85 < baseline - previous < size * 2
+                    or any(MATH_FACE.search(part["font"]) or part["flags"] & unsupported
+                           or abs(part["origin"][1] - baseline) > .3 or abs(part["size"] - size) > .3
+                           or part["color"] != span["color"] for part in line["spans"])):
+                break
+            # A thin strip through the middle of each glyph avoids clipping
+            # neighboring ascenders and descenders in a tightly spaced paragraph.
+            y = baseline - size * .35
+            strip = pymupdf.Rect(box.x0 + .05, y - .25, box.x1 - .05, y + .25)
+            if strip.is_empty or sum(strip.intersects(other) for other in occupied) != 1:
+                break
+            masked = INLINE_EQUATION.sub("ZXM000Q", text)
+            if not all(font.has_glyph(ord(c), fallback=False) for c in masked):
+                break
+            rows.append((strip, box, text, span))
+            previous = baseline
+        else:
+            replacements = {}
+
+            def replace(match):
+                token = allocate()
+                replacements[token] = match[0]
+                return token or match[0]
+
+            ready = [(strip, box, INLINE_EQUATION.sub(replace, text), span) for strip, box, text, span in rows]
+            if None in replacements:
+                return
+            values.update(replacements)
+            yield from ready
+
+
+def prepare_pdf(source, prepared, stop=None, *, inline_text=None):
     """Give paragraph layout no text to regroup inside protected regions."""
     with pymupdf.open(source) as doc:
         regions_by_page = {}
         changed = False
         formula_count = 0
         font_path = Path("/System/Library/Fonts/Supplemental/Times New Roman.ttf")
+        if not font_path.is_file():
+            from babeldoc.const import CACHE_FOLDER
+            font_path = Path(CACHE_FOLDER) / "fonts/NotoSerif-Regular.ttf"
         font = pymupdf.Font(fontfile=str(font_path)) if font_path.is_file() else None
+        # Tokens are resolved chapter-wide, so reserve literals even on later pages.
+        reserved = set()
+        if font:
+            for page in doc:
+                if stop is not None and stop.exists():
+                    return False, {}
+                reserved.update(MATH_TOKEN.findall(page.get_text().upper()))
+
+        def allocate():
+            nonlocal formula_count
+            while formula_count < 36**3:
+                token = formula_token(formula_count)
+                formula_count += 1
+                if token not in reserved:
+                    return token
+
         for page in doc:
             if stop is not None and stop.exists():
                 return False, {}
@@ -137,6 +220,7 @@ def prepare_pdf(source, prepared, stop=None):
             openings = list(mixed_style_openings(page)) if font else []
             formulas = []
             formula_lines = {}
+            plain_lines = []
             if font:
                 lines = list(line_rows(page))
                 for line, first, end, box, baseline, size in inline_formula_parts(lines):
@@ -144,21 +228,24 @@ def prepare_pdf(source, prepared, stop=None):
                         continue
                     if any(box.intersects(other) for other, _, _ in openings):
                         continue
-                    token = formula_token(formula_count)
-                    formula_count += 1
-                    while token in page.get_text() and formula_count < 36**3:
-                        token = formula_token(formula_count)
-                        formula_count += 1
+                    token = allocate()
+                    if token is None:
+                        break
                     formulas.append(InlineFormula(box, baseline, size, token))
                     _, replacements = formula_lines.setdefault(id(line), (line, {}))
                     replacements[first] = (end, token)
-            if not regions and not openings and not formulas:
+                if inline_text is not None:
+                    blockers = [b for _, b in regions] + [b for b, _, _ in openings] + [f.box for f in formulas]
+                    plain_lines = list(mask_plain_equations(page, blockers, font, allocate, inline_text))
+            if not regions and not openings and not formulas and not plain_lines:
                 continue
             changed = True
             if regions or formulas:
                 regions_by_page[page.number] = regions + [("inline", formula) for formula in formulas]
             for _, region in regions:
                 remove_text(page, region)
+            for strip, *_ in plain_lines:
+                remove_text(page, strip)
             for line, _ in formula_lines.values():
                 for span in line["spans"]:
                     span_box = pymupdf.Rect(span["bbox"])
@@ -168,6 +255,11 @@ def prepare_pdf(source, prepared, stop=None):
                 # Avoid touching a superscript that begins on the following line.
                 remove_text(page, pymupdf.Rect(box.x0, box.y0 + 1, box.x1, box.y1 - 1))
             apply_text_redactions(page)
+            for _, box, text, span in plain_lines:
+                anchor = pymupdf.Point(span["origin"])
+                scale = box.width / font.text_length(text, fontsize=span["size"])
+                page.insert_text(anchor, text, fontname="dichroman", fontfile=str(font_path), fontsize=span["size"],
+                                 color=pymupdf.sRGB_to_pdf(span["color"]), morph=(anchor, pymupdf.Matrix(scale, 1)))
             for line, replacements in formula_lines.values():
                 spans = line["spans"]
                 runs = []

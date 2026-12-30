@@ -14,6 +14,7 @@ from markdown_it import MarkdownIt
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
+from pdf_layout_runtime import INLINE_EQUATION
 from pdf_quality import MATH_RENDER_FAILURE
 
 ASSETS = Path(__file__).resolve().parent / "assets/katex"
@@ -25,7 +26,8 @@ MATH = rf"{DISPLAY}|(?<!\\)\$(?!\$)(?:\\[^\n]|[^\\$\n])+\$(?!\$)"
 CODE = (r"(?ms:^[ \t]{0,3}(?P<fence>(?P<fence_char>\x60|~)(?P=fence_char){2,})[^\n]*\n"
         r".*?(?:^[ \t]{0,3}(?P=fence)(?P=fence_char)*[ \t]*$|\Z))")
 INLINE_CODE = r"(?<!\x60)(?P<ticks>\x60+)(?!\x60)(?s:.*?)(?<!\x60)(?P=ticks)(?!\x60)"
-TOKENS = re.compile(rf"(?P<code>{CODE}|{INLINE_CODE})|(?P<math>{MATH})|(?P<figure>{FIGURE.pattern})")
+TOKENS = re.compile(rf"(?P<code>{CODE}|{INLINE_CODE})|(?P<math>{MATH})|(?P<figure>{FIGURE.pattern})"
+                    rf"|(?P<plain>{INLINE_EQUATION.pattern})")
 MATH_DELIMITERS = re.compile(
     rf"{CODE}|{INLINE_CODE}|{MATH}"
     r"|(?<!\\)\\\[(?P<display>[\s\S]*?)(?<!\\)\\\]"
@@ -63,6 +65,7 @@ img { max-width:100%; object-fit:contain; }
 .katex-display { margin:0; }
 .katex { font-size:1.06em; }
 .math-error { color:#8a2626; }
+.plain-equation { display:inline-block; max-width:100%; text-align:left; overflow-wrap:anywhere; }
 """
 
 RENDER_STYLE_ID = sha256(STYLE.encode()).hexdigest()[:12]
@@ -210,6 +213,11 @@ def markdown_html(markdown, figures, page_width=None):
             figure_markers.add(marker)
             html = f'<figure{wide}><img alt=""{size} src="{image_data(png)}"></figure>'
             block = True
+        elif match.lastgroup == "plain":
+            # Keep short equations together without interpreting asterisks
+            # or subscripts as Markdown. Allow long ones to wrap in cells.
+            html = f'<span class="plain-equation">{escape(token)}</span>'
+            block = False
         else:
             block = token.startswith("$$")
             tag, css = ("div", " display-math") if block else ("span", "")
@@ -321,8 +329,10 @@ class ChromiumRenderer:
 </head><body><main{css_class}>{body}</main></body></html>"""
         self.page.goto(ORIGIN, wait_until="load")
         math_errors = self.page.evaluate(TYPESET, MATH_RENDER_FAILURE)
-        expected = sum(m.lastgroup == "math" for m in TOKENS.finditer(normalize_math_delimiters(markdown)))
-        math_errors += abs(expected - self.page.locator(".math-source").count())
+        tokens = list(TOKENS.finditer(normalize_math_delimiters(markdown)))
+        for kind, selector in (("math", ".math-source"), ("plain", ".plain-equation")):
+            expected = sum(m.lastgroup == kind for m in tokens)
+            math_errors += abs(expected - self.page.locator(selector).count())
         self.page.evaluate("document.fonts.ready.then(() => true)")
         for size, leading, space, math_space, mx, my in layout_presets(rect, two_columns):
             chosen_my = my

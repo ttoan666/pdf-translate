@@ -35,9 +35,8 @@ def trace(stage, **fields):
 
 
 def segment_issue(code, segment_id, source):
-    from hashlib import sha256
     append_record(os.getenv("DICH_PDF_SUMMARY"), {
-        "code": code, "segment_id": segment_id, "source_sha256": sha256(source.encode()).hexdigest(),
+        "code": code, "segment_id": segment_id, "source_sha256": paragraph_fingerprint(source),
     })
     trace("segment_issue", code=code, segment_id=segment_id, source=source)
 
@@ -72,10 +71,9 @@ def paragraph_fingerprint(text):
 
 
 def segment_result(status, segment_id, source, target):
-    from hashlib import sha256
-    from translation_quality import normalize
-
-    digest = sha256(normalize(source).encode()).hexdigest()
+    # Language detection strips digits and operators. Coverage must distinguish
+    # headers 01/02 and equations that differ only by a sign or subscript.
+    digest = paragraph_fingerprint(source)
     append_record(os.getenv("DICH_PDF_SUMMARY"), {
         "kind": "result", "status": status, "segment_id": segment_id, "source_sha256": digest,
         **({"target_fingerprint": paragraph_fingerprint(target)} if target and status == "translated" else {}),

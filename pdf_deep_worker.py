@@ -25,13 +25,14 @@ import pymupdf
 from engine_runtime import ApiFailure, RequestGate, WorkStopped, fault_fields, worker_event
 from pdf_deep_render import CODE as FENCED_CODE, DISPLAY, FIGURE, INLINE_CODE, MARKDOWN, MATH, TOKENS, ChromiumRenderer
 from pdf_deep_render import RENDER_STYLE_ID, PageLayoutError, localize_math_connectives, normalize_math_delimiters
-from pdf_layout_runtime import COMPOUND_ACRONYM, figure_boxes, measurements, numeric_values, protected_equations
+from pdf_layout_runtime import (COMPOUND_ACRONYM, INLINE_EQUATION, figure_boxes, measurements,
+                                numeric_values, protected_equations)
 from pdf_quality import RAW_LATEX, columns, inspect_reflow, rendered_math_issues
 from translation_quality import CONNECTIVES, language_issue, normalize
 
 CACHE_VERSION = 1
 VISION_VERSION = 2
-RENDER_VERSION = 9
+RENDER_VERSION = 10
 MARKER_CACHE_VERSION = 1
 TRANSLATION_VERSION = 4
 HTTP_RETRY_STATUSES = {429, 502, 503, 504}
@@ -295,6 +296,13 @@ def layer_one(source, target, figures, rendered, lang_in, lang_out, *, source_pa
         issues.append("changed_number")
     if measurements(source_prose) != measurements(target_prose):
         issues.append("changed_measurement")
+
+    def plain_equations(text):
+        return [re.sub(r"\s+", "", m[0]) for m in INLINE_EQUATION.finditer(text)]
+
+    changed_plain = plain_equations(source_prose) != plain_equations(target_prose)
+    source_prose = INLINE_EQUATION.sub(" ", source_prose)
+    target_prose = INLINE_EQUATION.sub(" ", target_prose)
     language = language_issue(source_prose, target_prose, lang_in, lang_out) if normalize(source_prose) else None
     if language:
         issues.append(language)
@@ -334,7 +342,7 @@ def layer_one(source, target, figures, rendered, lang_in, lang_out, *, source_pa
         issues.append("raw_latex_leak")
     if RAW_HTML.search(without_math):
         issues.append("raw_html_leak")
-    if (displays != rendered_displays or (expected_math == actual_math and inline != rendered_inline)
+    if (changed_plain or displays != rendered_displays or (expected_math == actual_math and inline != rendered_inline)
             or changed_math(expected_math, actual_math, target_markdown, target_tokens, lang_out)):
         issues.append("changed_math")
     if (PLACEHOLDER.findall(source) != PLACEHOLDER.findall(target)
@@ -445,10 +453,11 @@ class ProtectedMarkdown:
 
     def replace(self, match):
         index = len(self.fragments) + 1
-        key = f"[[{match.lastgroup.upper()}_BLOCK_{index:03d}]]"
+        kind = "MATH" if match.lastgroup == "plain" else match.lastgroup.upper()
+        key = f"[[{kind}_BLOCK_{index:03d}]]"
         while key in self.literals or key in self.fragments:
             index += 1
-            key = f"[[{match.lastgroup.upper()}_BLOCK_{index:03d}]]"
+            key = f"[[{kind}_BLOCK_{index:03d}]]"
         self.fragments[key] = match[0]
         return key
 

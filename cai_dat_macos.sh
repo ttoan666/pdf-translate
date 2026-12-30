@@ -31,6 +31,11 @@ if [[ "$source_dir" != "$target" ]]; then
             cp -- "$source_dir/$name" "$target/$name"
         fi
     done
+    extra="glossaries/signal-processing-en-vi.csv"
+    if [[ -f "$source_dir/$extra" && ! -e "$target/$extra" ]]; then
+        mkdir -p "$target/glossaries"
+        cp -- "$source_dir/$extra" "$target/$extra"
+    fi
     if [[ -d "$source_dir/tests" ]]; then
         mkdir -p "$target/tests"
         for test_source in "$source_dir/tests/"*.py "$source_dir/tests/"*.swift; do

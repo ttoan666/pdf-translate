@@ -379,6 +379,7 @@ struct PDFJob: Codable, Identifiable {
     var publishedFiles: [String]?
     var reviewPages: [Int]?
     var retainedPages: [Int]?
+    var unresolvedSegments: Int?
     var provider = ""
     var result: String?
     var phase: JobPhase?
@@ -392,6 +393,17 @@ struct PDFJob: Codable, Identifiable {
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
     var isEpub: Bool { URL(fileURLWithPath: path).pathExtension.lowercased() == "epub" }
     var formatLabel: String { isEpub ? "EPUB" : "PDF" }
+    var reviewBadge: String? {
+        guard result != nil, !isEpub else { return nil }
+        if let pages = reviewPages, !pages.isEmpty { return "Kiểm tra \(pages.count) trang" }
+        if let n = unresolvedSegments, n > 0 { return "Kiểm tra \(n) đoạn" }
+        return nil
+    }
+    var qualityReport: URL? {
+        guard !isEpub, let folder = result, let mode else { return nil }
+        return URL(fileURLWithPath: folder, isDirectory: true)
+            .appendingPathComponent(".work/quality-\(mode.rawValue).json")
+    }
     var canChangePDFEngine: Bool {
         guard !isEpub else { return false }
         if result != nil { return true }
@@ -450,6 +462,7 @@ struct PDFJob: Codable, Identifiable {
         case id, path, mode, pdfEngine, kind, done, total, chaptersDone, chaptersTotal
         case progressFraction, segmentDone, segmentTotal, chapters
         case bookDir, primaryFile, publishedFiles, provider, result, phase, lastError, reviewPages, retainedPages
+        case unresolvedSegments
         case langIn, langOut, pageRangeSpec, selectedChapterIndices, skippedChapterIds, totalSourcePages
     }
 
@@ -481,6 +494,7 @@ struct PDFJob: Codable, Identifiable {
         publishedFiles = try? c.decodeIfPresent([String].self, forKey: .publishedFiles)
         reviewPages = try? c.decodeIfPresent([Int].self, forKey: .reviewPages)
         retainedPages = try? c.decodeIfPresent([Int].self, forKey: .retainedPages)
+        unresolvedSegments = try? c.decodeIfPresent(Int.self, forKey: .unresolvedSegments)
         provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? ""
         result = try? c.decodeIfPresent(String.self, forKey: .result)
         let rawPhase = try? c.decodeIfPresent(String.self, forKey: .phase)
@@ -525,6 +539,7 @@ struct WorkerEvent: Decodable {
     var merged_files: [String]?
     var pages_to_review: [Int]?
     var source_retained_pages: [Int]?
+    var unresolved_segments: Int?
     var chapters: [ChapterProgress]?
     var chapter: ChapterProgress?
     var duration_seconds: Double?
@@ -1212,6 +1227,7 @@ final class Controller: ObservableObject {
             jobs[index].publishedFiles = nil
             jobs[index].reviewPages = nil
             jobs[index].retainedPages = nil
+            jobs[index].unresolvedSegments = nil
             jobs[index].kind = nil
             jobs[index].phase = .queued
             jobs[index].done = 0
@@ -1867,6 +1883,7 @@ final class Controller: ObservableObject {
             jobs[index].publishedFiles = terminal.merged_files
             jobs[index].reviewPages = terminal.pages_to_review
             jobs[index].retainedPages = terminal.source_retained_pages
+            jobs[index].unresolvedSegments = terminal.unresolved_segments
             expandedJobs.remove(job)
             saveQueue()
             if !stoppingQueue && jobs.contains(where: pendingInRun) { next(); return }
@@ -2319,8 +2336,8 @@ struct MainView: View {
         let isRunning = controller.current == job.id
         let isDone = job.result != nil
         let isPreview = job.kind == .preview
-        if isDone, let pages = job.reviewPages, !pages.isEmpty {
-            Label("Kiểm tra \(pages.count) trang", systemImage: "exclamationmark.triangle")
+        if let badge = job.reviewBadge {
+            Label(badge, systemImage: "exclamationmark.triangle")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.orange)
         } else if isDone {
@@ -2391,6 +2408,11 @@ struct MainView: View {
                     .lineLimit(2)
                     .help("Các trang cần đối chiếu trong PDF gốc gồm \(pages.map(String.init).joined(separator: ", ")).")
             }
+            if isDone, let count = job.unresolvedSegments, count > 0 {
+                Text("Có \(count) đoạn được giữ nguyên sau khi thử lại. Xem mục segments trong báo cáo để biết lý do.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             HStack(spacing: 8) {
                 if isDone {
@@ -2426,6 +2448,15 @@ struct MainView: View {
                         .disabled(controller.running)
                 }
                 if let dir = folderTarget, FileManager.default.fileExists(atPath: dir) {
+                    if let report = job.qualityReport, FileManager.default.fileExists(atPath: report.path) {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([report])
+                        } label: {
+                            Image(systemName: "doc.text.magnifyingglass")
+                        }
+                        .help("Hiện báo cáo kiểm tra PDF trong Finder")
+                        .accessibilityLabel("Hiện báo cáo kiểm tra PDF")
+                    }
                     Button {
                         controller.openResults(dir)
                     } label: {

@@ -1,0 +1,33 @@
+source,target,tgt_lng
+spike,xung nhọn,vi
+spikes,xung nhọn,vi
+noise floor,mức nhiễu nền,vi
+impulse response,đáp ứng xung,vi
+step response,đáp ứng bậc thang,vi
+frequency response,đáp ứng tần số,vi
+amplitude response,đáp ứng biên độ,vi
+phase response,đáp ứng pha,vi
+sampling period,chu kỳ lấy mẫu,vi
+sampled signal,tín hiệu lấy mẫu,vi
+sample count,số mẫu,vi
+quantization noise,nhiễu lượng tử hóa,vi
+signal-to-noise ratio,tỷ số tín hiệu trên nhiễu,vi
+cutoff frequency,tần số cắt,vi
+low-pass filter,bộ lọc thông thấp,vi
+high-pass filter,bộ lọc thông cao,vi
+band-pass filter,bộ lọc thông dải,vi
+band-stop filter,bộ lọc chắn dải,vi
+passband,dải thông,vi
+stopband,dải chắn,vi
+group delay,trễ nhóm,vi
+phase shift,độ dịch pha,vi
+window,cửa sổ,vi
+windows,cửa sổ,vi
+aliasing,chồng phổ,vi
+spectral leakage,rò rỉ phổ,vi
+power spectral density,mật độ phổ công suất,vi
+discrete Fourier transform,biến đổi Fourier rời rạc,vi
+fast Fourier transform,biến đổi Fourier nhanh,vi
+convolution,tích chập,vi
+autocorrelation,tự tương quan,vi
+cross-correlation,tương quan chéo,vi

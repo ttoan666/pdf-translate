@@ -25,6 +25,29 @@ UNIT = (r"(?:°[CF]|dB|rpm|rad|[pnuµμmckMGT]?(?:Hz|Pa|Wh|Ah|mol|[mgsLNWVAKJΩF
         r"(?:\^[23]|[²³])?")
 MEASUREMENT = re.compile(rf"(?<!\w)({QUANTITY})\s*({UNIT}(?:\s*[/·]\s*{UNIT}){{0,2}})(?!\w)")
 
+# A parser can leave short inline equations in ordinary prose instead of
+# producing a math token. Match explicit operators and short operands only.
+# Keep the grammar bounded and on one line, outside identifiers and URLs.
+_LETTER = r"[A-Za-zΑ-Ωα-ω]"
+_INDEX = rf"(?:[₀-₉⁰¹²³⁴-⁹0-9]{{1,4}}|_(?:{_LETTER}|\d{{1,4}}))?"
+_POWER = r"(?:\^[+−-]?\d{1,3})?"
+_VAR = rf"{_LETTER}{{1,2}}{_INDEX}{_POWER}"
+_MAGNITUDE = r"(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][+−-]?\d+)?"
+_UNIT_EXPR = rf"[ \t\u00a0\u202f]*(?:{UNIT}(?:[ \t\u00a0\u202f]*[/·][ \t\u00a0\u202f]*{UNIT}){{0,2}}|%)(?!\w)"
+_SCALAR = rf"(?:{_MAGNITUDE}(?:{_UNIT_EXPR}|{_VAR})?|{_VAR})"
+_OP = r"[ \t\u00a0\u202f]*[+−*/×·÷±-][ \t\u00a0\u202f]*"
+_GROUP = rf"\([ \t\u00a0\u202f]*[+−-]?{_SCALAR}(?:{_OP}{_SCALAR}){{0,5}}[ \t\u00a0\u202f]*\){_POWER}"
+_ATOM = rf"(?:(?:sin|cos|tan|exp|log|sqrt|{_LETTER})?{_GROUP}|{_SCALAR})"
+_RELATION = r"[ \t\u00a0\u202f]*[=≤≥≈≠][ \t\u00a0\u202f]*[+−±-]?[ \t\u00a0\u202f]*"
+# Atomic operands bound backtracking. Do not expose the tail of a decimal,
+# exponent, unsupported operator or longer expression as ordinary prose.
+_SIDE = rf"(?>{_ATOM})(?:{_OP}(?>{_ATOM})){{0,12}}+"
+INLINE_EQUATION = re.compile(
+    rf"(?<![\w./?&#%=_^])(?:{_LETTER}{_GROUP}|{_VAR})(?:{_OP}(?>{_ATOM})){{0,8}}+"
+    rf"(?:{_RELATION}{_SIDE}){{1,4}}+"
+    r"(?![\w(&#^]|[.,]\d|[ \t\u00a0\u202f]*[=≤≥≈≠+−*/×·÷±-])"
+)
+
 
 def normalized_number(value):
     return re.sub(r"\s+", "", value).replace("−", "-").replace(",", ".").lower()

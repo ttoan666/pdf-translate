@@ -12,7 +12,7 @@ import pymupdf
 
 from translation_quality import english_prose, has_vietnamese_diacritics
 
-from pdf_layout_runtime import (CITATION, INDEXED_NAME, MATH_FACE, MATH_TOKEN, MEASUREMENT,
+from pdf_layout_runtime import (CITATION, INDEXED_NAME, INLINE_EQUATION, MATH_FACE, MATH_TOKEN, MEASUREMENT,
                                 equation_strokes, protected_equations)
 from pdf_diagnostics import paragraph_fingerprint
 
@@ -194,6 +194,36 @@ def mixed_source_issues(rendered, old, new, equations):
     return results
 
 
+def inline_equation_issues(source, rendered):
+    """Check printed expressions, including repetitions and line wraps.
+
+    Count standalone copies too. An intact display cannot make up for a
+    missing occurrence of the very same expression inside a paragraph.
+    """
+    def expressions(text):
+        return [re.sub(r"\s+", "", m[0]) for m in INLINE_EQUATION.finditer(text)]
+
+    expected, inline = Counter(), {}
+    for line in visible_lines(source):
+        text = "".join(span["text"] for span in line["spans"])
+        found = expressions(text)
+        expected.update(found)
+        if (found and "://" not in text and re.search(r"[^\W\d_]{3,}", INLINE_EQUATION.sub(" ", text))
+                and not any(MATH_FACE.search(s["font"]) for s in line["spans"])):
+            for expression in found:
+                inline.setdefault(expression, line["bbox"])
+    if not inline:
+        return []
+    actual = Counter()
+    for block in rendered.get_text("blocks", flags=pymupdf.TEXTFLAGS_TEXT):
+        lines = block[4].splitlines()
+        single = Counter(e for line in lines for e in expressions(line))
+        joined = Counter(expressions(" ".join(lines)))
+        actual.update(single | joined)
+    return [issue("inline_equation_changed", inline[key], count=count)
+            for key, count in (expected - actual).items() if key in inline]
+
+
 def inspect_page(source, rendered, originals=None, equation_regions=None, gutter=None):
     old = list(glyphs(source)) if originals is None else originals
     new = list(glyphs(rendered))
@@ -201,7 +231,8 @@ def inspect_page(source, rendered, originals=None, equation_regions=None, gutter
     boxes = [box for _, box in equations]
     if any(abs(a - b) > 0.8 for a, b in zip(source.rect, rendered.rect, strict=True)):
         return [issue("page_geometry", rendered.rect)]
-    issues = []
+    issues = inline_equation_issues(source, rendered) if any(g.text in "=≤≥≈≠" for g in old) else []
+    original_tokens = Counter(MATH_TOKEN.findall(source.get_text())) if any(g.text == "Z" for g in old) else Counter()
     if any(g.text in "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹" for g in old):
         scripts = Counter(w for w in INDEXED_NAME.findall(source.get_text()) if not w[-1].isascii())
         missing = scripts - Counter(INDEXED_NAME.findall(rendered.get_text()))
@@ -228,8 +259,11 @@ def inspect_page(source, rendered, originals=None, equation_regions=None, gutter
     for line in visible_lines(rendered, full=not rendered.rotation):
         box = pymupdf.Rect(line["bbox"])
         text = "".join(span["text"] for span in line["spans"])
-        if MATH_TOKEN.search(text):
-            issues.append(issue("placeholder_leaked", box))
+        for token in MATH_TOKEN.findall(text):
+            if original_tokens[token] > 0:
+                original_tokens[token] -= 1
+            else:
+                issues.append(issue("placeholder_leaked", box))
         if len(text.strip()) > 4 and box.get_area() > 0:
             if box.get_area() - (box & rendered.rect).get_area() > 4 and (
                 box.x0 < rendered.rect.x0 - 2 or box.x1 > rendered.rect.x1 + 2
@@ -354,7 +388,7 @@ def wrap_prose(text, font, width, size, *, keep_assignments=False):
     """Use measured advances, with no discretionary breaks inside a Latin word."""
     lines, line = [], ""
     if keep_assignments:
-        for pattern in (ASSIGNMENT, MEASUREMENT):
+        for pattern in (INLINE_EQUATION, ASSIGNMENT, MEASUREMENT):
             text = pattern.sub(lambda m: re.sub(r"\s+", "\u00a0", m[0]), text)
     for word in text.split(" ") if keep_assignments else text.split():
         word = word.replace("\u00a0", " ")
@@ -395,14 +429,14 @@ def reflow_broken_paragraphs(source, rendered, gutter, equations, fingerprints):
         broken = bool(fingerprints and letters_touch and paragraph_fingerprint(joined) in fingerprints
                       and paragraph_fingerprint(spaced) not in fingerprints)
         if not broken and (letters_touch or not (
-                re.search(r"[=≤≥≈≠]\s*\n|\n\s*[=≤≥≈≠]|[=≤≥≈≠] *\d+ +[,.;]", raw)
+                re.search(r"[=≤≥≈≠+−*/×·÷±-]\s*\n|\n\s*[=≤≥≈≠+−*/×·÷±-]|[=≤≥≈≠] *\d+ +[,.;]", raw)
                 or any("\n" in m[0] for m in MEASUREMENT.finditer(raw)))):
             continue
         text = " ".join((joined if broken else spaced).split())
         if re.search(r"[\[\]{}<>∑∫√\\\u200b\u00ad]", CITATION.sub("", text)) or len(text.split()) < 5:
             continue
         def expressions(value):
-            return Counter(re.sub(r"\s+", "", m[0]) for p in (ASSIGNMENT, MEASUREMENT) for m in p.finditer(value))
+            return Counter(re.sub(r"\s+", "", m[0]) for p in (INLINE_EQUATION, MEASUREMENT) for m in p.finditer(value))
 
         required = expressions(text)
         if not broken or required:
@@ -410,7 +444,7 @@ def reflow_broken_paragraphs(source, rendered, gutter, equations, fingerprints):
                 source_expressions = expressions(source.get_text())
             if not required or required - source_expressions:
                 continue
-        if re.search(r"[=≤≥≈≠]", ASSIGNMENT.sub("", text)):
+        if re.search(r"[=≤≥≈≠]", INLINE_EQUATION.sub("", text)):
             continue
         text = re.sub(r"(?<=\d) +(?=[,.;])", "", text)
         first = lines[0]["spans"][0]
@@ -506,7 +540,7 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False, equation
     baseline = spans[0]["origin"][1]
     for scale, leading in ((1, 1.25), (1, 1.12), (.94, 1.12), (.88, 1.12), (.84, 1.08), (.80, 1.06)):
         pts = max(7.5, size * scale)
-        lines = wrap_prose(text, font, right - region.x0, pts)
+        lines = wrap_prose(" ".join(text.split()), font, right - region.x0, pts, keep_assignments=True)
         if not lines or baseline + (len(lines) - 1) * pts * leading - font.descender * pts > bottom:
             continue
         band = pymupdf.Rect(region.x0, baseline - font.ascender * pts, right,
@@ -524,7 +558,7 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False, equation
 
 
 def separate_prose_lines(source, rendered, collision, gutter, equations):
-    """Move the lower lines of a compact overlap only if the whole band is clear."""
+    """Separate a compact overlap, keeping all original and new positions clear."""
     from babeldoc.const import CACHE_FOLDER
     from pdf_layout import apply_text_redactions, remove_text
 
@@ -542,6 +576,7 @@ def separate_prose_lines(source, rendered, collision, gutter, equations):
     if size < 7 or size > 20:
         return False
     band = pymupdf.Rect()
+    original = pymupdf.Rect()
     previous, baseline = None, first["origin"][1]
     placements = []
     for line in group:
@@ -561,23 +596,29 @@ def separate_prose_lines(source, rendered, collision, gutter, equations):
             baseline = max(y, baseline + size * 1.30)
         previous = y
         width = font.text_length(text, fontsize=size)
-        band |= pymupdf.Rect(line["bbox"])
+        original |= pymupdf.Rect(line["bbox"])
         band |= pymupdf.Rect(x, baseline - font.ascender * size, x + width, baseline - font.descender * size)
         placements.append(((x, baseline), text))
-    if not rendered.rect.contains(band) or (gutter and band.x0 < gutter < band.x1):
-        return False
     obstacles = [pymupdf.Rect(line["bbox"]) for line in lines if line not in group]
     obstacles.extend(box for _, box in equations)
     for page in (source, rendered):
         obstacles.extend(image_boxes(page))
         obstacles.extend(path["rect"] + (-.5, -.5, .5, .5) for path in page.get_drawings())
     obstacles.extend(link["from"] for link in rendered.get_links())
+    # At the bottom of a page or just above a diagram the lower line cannot
+    # move down by a full line. Borrow only the missing space from above.
+    bottom = min([rendered.rect.y1] + [box.y0 - 1 for box in obstacles
+                                      if box.y0 >= original.y1 and box.x0 < band.x1 and box.x1 > band.x0])
+    rise = max(0, band.y1 - bottom)
+    band = original | (band + (0, -rise, 0, -rise))
+    if rise > size * 1.3 or not rendered.rect.contains(band) or (gutter and band.x0 < gutter < band.x1):
+        return False
     if any(box.intersects(band) for box in obstacles):
         return False
     remove_text(rendered, band)
     apply_text_redactions(rendered)
-    for point, text in placements:
-        rendered.insert_text(point, text, fontname="dichqaserif", fontfile=str(path),
+    for (x, y), text in placements:
+        rendered.insert_text((x, y - rise), text, fontname="dichqaserif", fontfile=str(path),
                              fontsize=size, color=pymupdf.sRGB_to_pdf(first["color"]))
     return True
 

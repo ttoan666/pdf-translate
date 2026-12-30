@@ -8,12 +8,12 @@ from unittest.mock import Mock, patch
 
 import pymupdf
 
-from batch_translate import pdf_review_summary
+from batch_translate import pdf_review_summary, pdf_translation_coverage
 from pdf2zh_worker import INPUT_MARKER, check_segment, render_script_forms, restore_local_terms, translation_request
 from pdf_deep_render import ChromiumRenderer, PageLayoutError
 from pdf_deep_worker import translate_pdf
 from pdf_deep_worker import ProtectedMarkdown, read_vision_page, missing_marker_equations, SOURCE_PAGE_FALLBACK, layer_one
-from pdf_diagnostics import paragraph_fingerprint
+from pdf_diagnostics import paragraph_fingerprint, segment_result
 from pdf_layout_runtime import intact_prose_boxes, native_box, numbered_equations, protected_equations, script_spellings
 from pdf_quality import quality_gate, glyphs, inspect_page
 
@@ -21,7 +21,348 @@ FONTS = Path.home() / ".cache/babeldoc/fonts"
 SERIF = FONTS / "NotoSerif-Regular.ttf"
 
 
+class CoverageTests(unittest.TestCase):
+    def test_connection_probe_is_not_a_paragraph_even_if_factory_raises(self):
+        from types import SimpleNamespace
+        from pdf2zh_next.translator import utils
+        from pdf2zh_next.translator.base_translator import BaseTranslator
+        from pdf2zh_worker import install_pdf_literal_protection
+
+        translator = SimpleNamespace(ignore_cache=True)
+        requests = []
+
+        def send(instance, text, *args):
+            requests.append(text)
+            return "Xin chào"
+
+        def factory(fail=False):
+            BaseTranslator.translate(translator, "Hello", ignore_cache=True)
+            if fail:
+                raise RuntimeError("provider offline")
+            return translator
+
+        with (patch.object(utils, "_create_translator_instance", factory),
+              patch.object(BaseTranslator, "translate", send),
+              patch.object(BaseTranslator, "llm_translate", BaseTranslator.llm_translate),
+              patch("pdf2zh_worker.segment_result") as record):
+            install_pdf_literal_protection()
+            self.assertIs(utils._create_translator_instance(), translator)
+            with self.assertRaises(RuntimeError):
+                utils._create_translator_instance(fail=True)
+            record.assert_not_called()
+            self.assertEqual(BaseTranslator.translate(translator, "Hello", ignore_cache=True), "Xin chào")
+            record.assert_called_once_with("translated", None, "Hello", "Xin chào")
+            self.assertEqual(requests, ["Hello"] * 3)
+
+    def test_coverage_retains_different_signs_indices_and_page_numbers(self):
+        with patch("pdf_diagnostics.append_record") as append:
+            for text in ("Notes / 01", "Notes / 02", "Notes  / 02", "x₁ = 3", "x₂ = 3"):
+                segment_result("translated", 0, text, "Đã dịch")
+            segment_result("unresolved", 1, "x₂ = −3", None)
+        rows = [call.args[1] for call in append.call_args_list]
+        report = pdf_translation_coverage([], rows)
+        self.assertEqual((report["translated"], report["untranslated"]), (4, 1))
+        self.assertNotIn("Notes", json.dumps(rows))
+
+    def test_short_fallback_is_reported_even_without_a_known_page(self):
+        short = {"kind": "result", "segment_id": None, "status": "unresolved", "source_sha256": "one"}
+        report = {"pages": [{"page": 1, "status": "PASS"}], "pages_to_review": [],
+                  "segments": [short, short, dict(short, source_sha256="two", segment_id=0)]}
+        expected = {"pages_to_review": [], "source_retained_pages": [], "unresolved_segments": 2}
+        self.assertEqual(pdf_review_summary(report), expected)
+        self.assertEqual(pdf_review_summary(json.loads(json.dumps(report))), expected)
+        report["segments"] = [{"kind": "result", "status": "unresolved", "source_sha256": "deep-page"}]
+        self.assertNotIn("unresolved_segments", pdf_review_summary(report))
+
+    def test_translated_duplicate_does_not_hide_an_unresolved_occurrence(self):
+        row = {"kind": "result", "segment_id": 0, "source_sha256": "repeat"}
+        for order in (["translated", "unresolved"], ["unresolved", "translated"]):
+            records = [dict(row, status=status, chapter_id=i) for i, status in enumerate(order)]
+            summary = pdf_translation_coverage([], records)
+            self.assertEqual(summary["unresolved_segments"], 1)
+            self.assertEqual(summary["translated"], 0)
+            self.assertTrue(summary["needs_review"])
+            self.assertEqual(pdf_review_summary(summary)["unresolved_segments"], 1)
+            deep = pdf_translation_coverage([{"status": "PASS", "deep_qa": {}, "page": 1}], records)
+            self.assertEqual(deep["translated"], 1)
+            self.assertNotIn("unresolved_segments", deep)
+
+
+class InlineEquationTests(unittest.TestCase):
+    def test_match_whole_chains_units_and_decimals_only(self):
+        from pdf_layout_runtime import INLINE_EQUATION
+
+        for expr in ("x\u00a0=\u00a0b + c", "x = 0.125MHz", "a = 9.81 m/s²", "I = −5.4 μA", "k = 3.5e-4 Hz",
+                     "V = 3,4mV", "y = 2x + 3 = 7", "Δm = (30 − 21) / 3 = 3"):
+            with self.subTest(expr=expr):
+                self.assertEqual(INLINE_EQUATION.findall(f"Read {expr} here."), [expr])
+                locked = ProtectedMarkdown(f"Read {expr} here.")
+                self.assertEqual(list(locked.fragments.values()), [expr])
+        for literal in ("https://example.org/x=5?q=r&y=z#t=4", "x = 3.5unknown", "x = y + coefficient",
+                        "x = (b + c", "x = a^word", "x == a", "x = a = unknown", "x = a +"):
+            with self.subTest(literal=literal):
+                self.assertEqual(INLINE_EQUATION.findall(literal), [])
+
+    def test_local_retry_masks_equation_ids_and_requires_an_exact_round_trip(self):
+        source = "Choose ZXM003Q and ZXM004Q at 9 °C."
+        message, terms = translation_request(source, [], repair=2)
+        self.assertTrue(message.endswith("Choose VAR_A and VAR_B at VALUE_C."))
+        real = restore_local_terms(source, "Chọn VAR_A và VAR_B ở VALUE_C.", terms)
+        self.assertEqual(real, "Chọn ZXM003Q và ZXM004Q ở 9 °C.")
+        self.assertIsNone(check_segment(source, real)[1])
+        self.assertFalse(restore_local_terms(source, "Chọn VAR_A ở VALUE_C.", terms))
+        self.assertFalse(restore_local_terms(source, "Chọn VAR_B và VAR_B ở VALUE_C.", terms))
+
+    def test_cache_and_reporting_distinguish_two_documents_using_the_same_token(self):
+        import os
+        from types import SimpleNamespace
+        from pdf2zh_next.translator import utils
+        from pdf2zh_next.translator.base_translator import BaseTranslator
+        from pdf2zh_worker import install_pdf_literal_protection
+
+        cache, calls, records = {}, [], []
+        translator = SimpleNamespace(ignore_cache=False, translate_call_count=0, translate_cache_call_count=0,
+                                     cache=SimpleNamespace(get=cache.get, set=cache.__setitem__))
+        raw = "Calculate ZXM000Q before the next step."
+        prompt = INPUT_MARKER + json.dumps([{"id": 0, "input": raw}])
+        answer = "Tính ZXM000Q trước bước tiếp theo."
+
+        def send(instance, text, *args):
+            calls.append(text)
+            return json.dumps([{"id": 0, "output": answer}])
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "equations.json"
+            for expr in ("x² = 4", "x₂ = 4", "x² = 4"):
+                path.write_text(json.dumps({"ZXM000Q": expr}), encoding="utf-8")
+                with (patch.dict(os.environ, DICH_PDF_EQUATIONS=str(path)),
+                      patch.object(utils, "_create_translator_instance", utils._create_translator_instance),
+                      patch.object(BaseTranslator, "translate", BaseTranslator.translate),
+                      patch.object(BaseTranslator, "llm_translate", send),
+                      patch("pdf_diagnostics.append_record", lambda _, row: records.append(row))):
+                    install_pdf_literal_protection()
+                    output = BaseTranslator.llm_translate(translator, prompt)
+                target = answer.replace("ZXM000Q", expr)
+                self.assertEqual(json.loads(output)[0]["output"], target)
+                self.assertEqual(records[-1]["status"], "translated")
+                self.assertEqual(records[-1]["source_sha256"], paragraph_fingerprint(raw.replace("ZXM000Q", expr)))
+                self.assertEqual(records[-1]["target_fingerprint"], paragraph_fingerprint(target))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(translator.translate_cache_call_count, 1)
+        self.assertEqual(pdf_translation_coverage([], records)["translated"], 2)
+        self.assertTrue(all("ZXM000Q" in value for value in cache.values()))
+
+    def test_dropped_equation_is_never_cached_or_published_as_translated(self):
+        from pdf2zh_worker import audited_pdf_request
+
+        text = "Use ZXM000Q before the last step."
+        prompt = INPUT_MARKER + json.dumps([{"id": 2, "input": text}])
+        def reply(request):
+            bad = "Hãy làm bước cuối."
+            return json.dumps([{"id": 2, "output": bad}]) if INPUT_MARKER in request else bad
+
+        with patch("pdf2zh_worker.segment_result") as result:
+            response, valid = audited_pdf_request(prompt, reply)
+        result.assert_called_once_with("unresolved", 2, text, None)
+        self.assertFalse(valid)
+        restored = render_script_forms(prompt, response, {}, {"ZXM000Q": "x = a + b"})
+        self.assertEqual(json.loads(restored)[0]["output"], "Use x = a + b before the last step.")
+
+    @unittest.skipUnless(SERIF.is_file(), "BabelDOC font assets required")
+    def test_whole_block_order_link_code_and_later_page_literal_survive(self):
+        from pdf_layout import prepare_pdf
+
+        with TemporaryDirectory() as folder:
+            src, dst = (Path(folder) / name for name in ("source.pdf", "prepared.pdf"))
+            rows = ["The first line introduces the model.", "Keep x² = 4 and x₂ = 3 in this order.",
+                    "The final line completes the argument."]
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                for i, row in enumerate(rows):
+                    page.insert_text((40, 80 + 15 * i), row, fontname="noto", fontfile=str(SERIF))
+                page.insert_text((40, 165), "See x = a + b on this page.")
+                page.insert_link({"kind": pymupdf.LINK_URI, "uri": "https://example.org/",
+                                  "from": page.search_for("a + b")[0]})
+                page.insert_text((40, 210), "print(x = a + b)")
+                page.insert_text((40, 270), "Use x = a + b in this listing.", fontname="cour")
+                doc.new_page().insert_text((40, 90), "Original ID ZXM000Q.")
+                doc.save(src)
+            original = src.read_bytes()
+            mapping = {}
+            changed, regions = prepare_pdf(src, dst, inline_text=mapping)
+            self.assertTrue(changed)
+            self.assertFalse(regions)
+            self.assertEqual(mapping, {"ZXM001Q": "x² = 4", "ZXM002Q": "x₂ = 3"})
+            self.assertEqual(src.read_bytes(), original)
+            with pymupdf.open(dst) as result:
+                blocks = [b[4] for b in result[0].get_text("blocks") if "ZXM001Q" in b[4]]
+                self.assertEqual(len(blocks), 1)
+                restored = render_script_forms(blocks[0], blocks[0], {}, mapping)
+                self.assertEqual(restored.replace("\u00a0", " ").splitlines(), rows)
+                self.assertEqual(result[0].get_text().count("x = a + b"), 3)
+                self.assertEqual(result[0].get_links()[0]["uri"], "https://example.org/")
+                self.assertIn("Original ID ZXM000Q.", result[1].get_text())
+                self.assertFalse(inspect_page(result[1], result[1]))
+
+    def test_inline_expression_crossing_two_ordinary_font_runs(self):
+        from pdf_layout import prepare_pdf
+
+        with TemporaryDirectory() as folder, pymupdf.open() as doc:
+            page = doc.new_page()
+            first = "Compute x = "
+            page.insert_text((40, 72), first)
+            page.insert_text((40 + pymupdf.get_text_length(first), 72), "a + b here.", fontname="heit")
+            src, dst = (Path(folder) / name for name in ("source.pdf", "prepared.pdf"))
+            doc.save(src)
+            mapping = {}
+            self.assertTrue(prepare_pdf(src, dst, inline_text=mapping)[0])
+            self.assertEqual(mapping, {"ZXM000Q": "x = a + b"})
+            with pymupdf.open(dst) as masked:
+                self.assertEqual(masked[0].get_text().replace("\u00a0", " ").strip(), "Compute ZXM000Q here.")
+
+    def test_rendered_sign_change_requires_fallback_even_with_an_intact_display(self):
+        with TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("source.pdf", "rendered.pdf", "verified.pdf")]
+            for path, prose in zip(paths[:2], ("Use x = a + b for the sum.", "Dung x = a - b cho tong.")):
+                with pymupdf.open() as doc:
+                    page = doc.new_page()
+                    page.insert_text((40, 72), prose)
+                    page.insert_text((135, 140), "x = a + b")
+                    doc.save(path)
+            result, = quality_gate(*paths)
+            self.assertEqual(result["before_source_fallback"][0]["code"], "inline_equation_changed")
+            self.assertEqual(result["actions"], [{"action": "retain_source_page"}])
+            self.assertEqual(result["status"], "WARNING")
+            with pymupdf.open(paths[2]) as checked:
+                self.assertEqual(checked[0].get_text().count("x = a + b"), 2)
+
+    def test_wrapped_formula_and_real_placeholder_literal_are_distinguished(self):
+        with pymupdf.open() as source, pymupdf.open() as target:
+            a, b = source.new_page(), target.new_page()
+            a.insert_text((40, 70), "Code ZXM005Q uses x = a + b here.")
+            b.insert_text((40, 70), "Ma ZXM005Q dung x = a +")
+            b.insert_text((40, 85), "b o day.")
+            self.assertFalse(inspect_page(a, b))
+            b.insert_text((40, 155), "ZXM005Q")
+            self.assertIn("placeholder_leaked", [i["code"] for i in inspect_page(a, b)])
+
+
 class MathTests(unittest.TestCase):
+    def test_ordinary_inline_equations_preserve_both_sides_in_fast_and_deep(self):
+        cases = [
+            ("x = a + b", "x = a - b"), ("F = m × a", "F = m × b"),
+            ("y = 2x + 5", "y = 2z + 5"), ("V = 2.1e-3", "U = 2.1e-3"),
+            ("P = A / (B + C)", "P = A / (B - C)"), ("x² + y² = z²", "x² - y² = z²"),
+            ("a = f(t)", "a = f(u)"), ("f(t) = sin(t)", "f(t) = cos(t)"),
+            ("x_i = a_i * b_i", "x_i = a_i / b_i"),
+        ]
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((40, 72), "Test")
+            for equation, damaged in cases:
+                with self.subTest(equation=equation):
+                    raw = f"Use {equation} here."
+                    valid, bad = f"Dùng {equation} ở đây.", f"Dùng {damaged} ở đây."
+                    self.assertIsNone(check_segment(raw, valid)[1])
+                    self.assertEqual(check_segment(raw, bad)[1], "invalid_placeholders")
+                    message, values = translation_request(raw, [])
+                    self.assertEqual(list(values.values()), [equation])
+                    self.assertNotIn(equation, message.split("\n\n\n")[-1])
+                    locked = ProtectedMarkdown(raw)
+                    self.assertEqual(locked.markdown, "Use [[MATH_BLOCK_001]] here.")
+                    self.assertEqual(locked.restore("Dùng [[MATH_BLOCK_001]] ở đây."), valid)
+                    self.assertIn("changed_math", layer_one(raw, bad, {}, page, "en", "vi"))
+                    self.assertNotIn("changed_math", layer_one(raw, valid, {}, page, "en", "vi"))
+
+    def test_plain_equation_is_not_markdown_formatting_or_a_query_parameter(self):
+        from pdf_deep_render import markdown_html
+
+        literal = "Use x_i = a_i * b_i and x = a*b*c."
+        example = "Read https://example.org/path?a=b&x=5, then compare " + chr(96) + "x=y" + chr(96)
+        marked = ProtectedMarkdown(example + ". " + literal)
+        self.assertIn("?a=b&x=5", marked.markdown)
+        self.assertEqual(len(marked.fragments), 3)
+        self.assertEqual(marked.restore(marked.markdown), example + ". " + literal)
+        html = markdown_html(literal, {})
+        self.assertEqual(html.count('class="plain-equation"'), 2)
+        self.assertIn(">x_i = a_i * b_i</span>", html)
+        self.assertIn(">x = a*b*c</span>", html)
+        self.assertNotIn("<em>", html)
+
+    def test_optional_signal_glossary_is_additive(self):
+        import csv
+        from batch_translate import snapshot_glossaries
+
+        root = Path(__file__).resolve().parents[1]
+        base = snapshot_glossaries(root, {})
+        enabled = snapshot_glossaries(root, {"translation": {
+            "glossaries": "glossary.csv, glossaries/signal-processing-en-vi.csv"}})
+        self.assertEqual(len(base), 1)
+        self.assertEqual(enabled[:1], base)
+        self.assertEqual(len(enabled), 2)
+        terms = {}
+        for _, data in enabled:
+            for row in csv.DictReader(data.decode("utf-8").splitlines()):
+                key = row["source"].casefold()
+                self.assertNotIn(key, terms)
+                self.assertTrue(row["target"] and row["tgt_lng"] == "vi")
+                terms[key] = row["target"]
+        self.assertEqual(terms["spike"], "xung nhọn")
+        self.assertEqual(terms["moving average"], "trung bình trượt")
+
+    def test_local_repair_protects_units_and_avoids_marker_digits(self):
+        from pdf2zh_worker import REPAIR_PASS, adapt_segments, audited_pdf_request
+
+        source = "Wait 4 s after the spike at t {v1}."
+        header = "| spike | xung nhọn |\n"
+        prompt = header + INPUT_MARKER + json.dumps([{"id": 1, "input": source}])
+        attempts = []
+
+        def translate(raw, glossary):
+            message, terms = translation_request(raw, glossary, repair=REPAIR_PASS.get())
+            attempts.append(message.split("\n\n\n")[-1])
+            if len(attempts) < 3:
+                return "Chờ 4 giây sau xung nhọn tại t {v1}."
+            self.assertEqual(terms, {"VAR_A": "t {v1}", "TERM_B": "xung nhọn", "VALUE_C": "4 s"})
+            return restore_local_terms(raw, "Chờ VALUE_C sau TERM_B tại VAR_A.", terms)
+
+        result, ok = audited_pdf_request(prompt, lambda p: adapt_segments(p, translate))
+        self.assertTrue(ok)
+        self.assertEqual(len(set(attempts)), 3)
+        self.assertEqual(json.loads(result)[0]["output"], "Chờ 4 s sau xung nhọn tại t {v1}.")
+        self.assertEqual(REPAIR_PASS.get(), 0)
+        msg, terms = translation_request("Keep VALUE_A and wait 4 s.", [], repair=2)
+        self.assertEqual(terms, {"VALUE_B": "4 s"})
+        self.assertIn("Keep VALUE_A and wait VALUE_B.", msg)
+        for bad in ["VALUE_A VALUE_BB", "VALUE_A VALUE_B VALUE_B", "VALUE_A VALUE_B TERM_F"]:
+            self.assertFalse(restore_local_terms("Keep VALUE_A and wait 4 s.", bad, terms))
+
+    def test_repair_keeps_only_relevant_glossary_entries_and_equation_tokens(self):
+        from pdf2zh_worker import SINGLE_MARKER, adapt_segments, audited_pdf_request
+
+        source = "A spike lasts {v1} samples on average."
+        header = ("| Source Term | Target Term |\n|-------------|-------------|\n"
+                  "| spike | xung nhọn |\n| RAG | RAG |\n| kernel | nhân |\n")
+        prompt = header + INPUT_MARKER + json.dumps([{"id": 2, "input": source}])
+        calls = []
+
+        def request(payload):
+            calls.append(payload)
+            if SINGLE_MARKER not in payload:
+                return json.dumps([{"id": 2, "output": "Một xung kéo dài vài mẫu."}])
+
+            def repair(text, terms):
+                self.assertEqual(text, source)
+                self.assertEqual(terms, [("spike", "xung nhọn")])
+                return "Một xung nhọn kéo dài trung bình {v1} mẫu."
+
+            return adapt_segments(payload, repair)
+
+        output, valid = audited_pdf_request(prompt, request)
+        self.assertTrue(valid)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(json.loads(output)[0]["output"], "Một xung nhọn kéo dài trung bình {v1} mẫu.")
+
     def test_duplicate_detection_must_actually_cut_a_word(self):
         with pymupdf.open() as doc:
             page = doc.new_page()
@@ -413,7 +754,7 @@ class FastLayoutTests(unittest.TestCase):
         self.assertIn("[3].", output)
         self.assertFalse(self.inspect(rows, source=src.replace("24", "23"))[0]["actions"])
 
-    def inspect(self, rows, *, obstruction=False, fingerprints=(), source=None, keep_lines=False):
+    def inspect(self, rows, *, obstruction=False, ceiling=False, fingerprints=(), source=None, keep_lines=False):
         with TemporaryDirectory() as temp, pymupdf.open() as src, pymupdf.open() as dst:
             paths = [Path(temp) / (n + ".pdf") for n in ("source", "translated", "checked")]
             original = src.new_page(width=300, height=260)
@@ -425,6 +766,8 @@ class FastLayoutTests(unittest.TestCase):
             if obstruction:
                 for p in (page, original):
                     p.draw_line((10, 61), (280, 61))
+                    if ceiling:
+                        p.draw_line((10, 35), (280, 35))
             src.save(paths[0])
             dst.save(paths[1])
             entry, = quality_gate(*paths, fingerprints=fingerprints)
@@ -445,6 +788,12 @@ class FastLayoutTests(unittest.TestCase):
         self.assertEqual(entry["actions"][0]["action"], "separate_lines")
         self.assertEqual(output, " ".join(t for _, t in rows))
         self.assertEqual(entry["status"], "PASS")
-        blocked, _ = self.inspect(rows, obstruction=True)
+        # Just above a rule the group can rise into empty space, but never
+        # through another rule above it.
+        raised, output = self.inspect(rows, obstruction=True)
+        self.assertEqual(raised["actions"][-1]["action"], "separate_lines")
+        self.assertEqual(raised["status"], "PASS")
+        self.assertEqual(output, " ".join(t for _, t in rows))
+        blocked, _ = self.inspect(rows, obstruction=True, ceiling=True)
         self.assertEqual(blocked["actions"][-1]["action"], "retain_source_page")
         self.assertEqual(blocked["status"], "WARNING")

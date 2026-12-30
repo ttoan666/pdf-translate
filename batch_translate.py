@@ -725,7 +725,9 @@ def pdf_translation_coverage(pages, records):
         if row.get("kind") != "result":
             continue
         key = (row.get("chapter_id"), row["source_sha256"]) if deep else row["source_sha256"]
-        if row["status"] == "translated" or key not in outcomes:
+        # Each result is final for one occurrence, after retries. A successful
+        # occurrence must not hide a fallback elsewhere in the same book.
+        if key not in outcomes or row["status"] == "unresolved" or outcomes[key] == "skipped":
             outcomes[key] = row["status"]
     residue = sum(len(page.get("source_prose", [])) for page in pages)
     misses = sum(value == "unresolved" for value in outcomes.values())
@@ -743,6 +745,7 @@ def pdf_translation_coverage(pages, records):
         "font_errors": sum(issue["code"] in ("small_font", "excessive_shrink", "invalid_glyph") for issue in issues),
         "pages_to_review": [page["page"] for page in pages if page["status"] != "PASS"],
         "rendered_source_blocks": residue,
+        **({"unresolved_segments": misses} if not deep else {}),
         "response_structure_repairs": sum(row.get("kind") == "structure" for row in records),
         "count_scope": "deep_pages" if deep else "distinct_worker_source_segments_and_visible_source_residue",
     }
@@ -761,7 +764,8 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
     with TemporaryDirectory(prefix=".layout-", dir=source.parent) as temporary:
         folder = Path(temporary)
         prepared = folder / source.name
-        changed, regions = (False, []) if deep else prepare_pdf(source, prepared, stop)
+        inline_text = {}
+        changed, regions = (False, []) if deep else prepare_pdf(source, prepared, stop, inline_text=inline_text)
         if stop is not None and stop.exists():
             return STOPPED
         diagnostics = None
@@ -779,7 +783,7 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
                                          deep_cache, parse_provider or provider, stop)
         else:
             reason = run_pdf_worker(root, prepared if changed else source, rendered, config, provider,
-                                    "mono", glossaries, stop, diagnostics)
+                                    "mono", glossaries, stop, diagnostics, inline_text=inline_text)
         if reason is not None:
             return reason
         names = [path.name for path in rendered.glob("*.pdf")]
@@ -842,7 +846,8 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
         return None
 
 
-def run_pdf_worker(root, source, output, config, provider, mode, glossaries, stop=None, diagnostics=None):
+def run_pdf_worker(root, source, output, config, provider, mode, glossaries, stop=None, diagnostics=None,
+                   *, inline_text=None):
     isolated = deepcopy(config)
     silicon = provider.engine == "siliconflow"
     local = provider.engine == "ollama"
@@ -887,6 +892,12 @@ def run_pdf_worker(root, source, output, config, provider, mode, glossaries, sto
     )
     env.update(DICH_QPS=str(provider.qps), DICH_CONCURRENCY=str(concurrency), DICH_PARENT_PID=str(os.getpid()))
     env["DICH_PDF_SUMMARY"] = str(output / "segments.jsonl")
+    env.pop("DICH_PDF_EQUATIONS", None)
+    if inline_text:
+        # This map lives only inside the per-chapter temporary directory.
+        equations_file = output / "equations.json"
+        write_receipt(equations_file, inline_text)
+        env["DICH_PDF_EQUATIONS"] = str(equations_file)
     if diagnostics is not None:
         env["DICH_PDF_TRACE_FILE"] = str(diagnostics / "exchange.jsonl")
     if stop is not None:
@@ -1250,7 +1261,8 @@ def snapshot_glossaries(root, raw):
     names = raw.get("translation", {}).get("glossaries", "glossary.csv")
     if not names or names == "null":
         return []
-    return [(Path(name).name, (root / name).read_bytes()) for name in names.split(",")]
+    return [(Path(name).name, (root / name).read_bytes())
+            for name in map(str.strip, names.split(",")) if name]
 
 
 def split_pdf(doc, path, first, last):
@@ -1529,7 +1541,17 @@ def pdf_review_summary(report):
     pages = report.get("pages", [])
     retained = [p["page"] for p in pages if any(
         action["action"].startswith("retain_source") for action in p.get("actions", []))]
-    return {"pages_to_review": report.get("pages_to_review", []), "source_retained_pages": retained}
+    result = {"pages_to_review": report.get("pages_to_review", []), "source_retained_pages": retained}
+    # Fast may keep a short label, number or sentence that the full-page
+    # language check cannot locate. Segment IDs are local to one request.
+    unresolved = report.get("unresolved_segments")
+    if unresolved is None:
+        unresolved = len({r["source_sha256"] for r in report.get("segments", [])
+                          if r.get("kind") == "result" and r.get("status") == "unresolved"
+                          and "segment_id" in r and r.get("source_sha256")})
+    if unresolved:
+        result["unresolved_segments"] = unresolved
+    return result
 
 
 def translate_epub(root, source, mode, settings, stop, preview=False, route="cloud",
@@ -2365,7 +2387,7 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
         merged_files=merged_files,
         primary_file=str(book_dir / merged_files[0]),
         reused=False,
-        **pdf_review_summary({"pages": qa_pages, **pdf_qa}),
+        **pdf_review_summary({"pages": qa_pages, "segments": qa_segments, **pdf_qa}),
     )
 
 

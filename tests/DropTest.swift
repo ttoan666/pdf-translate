@@ -205,6 +205,7 @@ struct DropTest {
                     raise SystemExit
                 time.sleep(0.02)
             hints = dict(pages_to_review=[3, 7], source_retained_pages=[7]) if engine != "absent" else {}
+            if engine == "fast": hints = dict(pages_to_review=[], source_retained_pages=[], unresolved_segments=2)
             emit("done", path=str(root), done=1, total=1, **hints)
         """#
         try Data(stub.utf8).write(to: work.appendingPathComponent("batch_translate.py"))
@@ -277,6 +278,10 @@ struct DropTest {
         precondition(completed.reviewPages == [3, 7] && completed.retainedPages == [7])
         let restored = try JSONDecoder().decode([PDFJob].self, from: Data(contentsOf: queue))
         precondition(restored[1].reviewPages == [3, 7] && restored[1].retainedPages == [7])
+        precondition(restored[1].reviewBadge == "Kiểm tra 2 trang")
+        precondition(restored[0].unresolvedSegments == 2 && restored[0].reviewBadge == "Kiểm tra 2 đoạn")
+        precondition(restored[0].qualityReport?.path == work.appendingPathComponent(".work/quality-mono.json").path)
+        precondition(restored[2].reviewBadge == nil && restored[2].qualityReport == nil)
         precondition(restored[2].reviewPages == nil && restored[2].retainedPages == nil)
         controller.applyOptions(
             to: deepID, langIn: "en", langOut: "vi", mode: .mono, pdfEngine: .fast,
@@ -286,6 +291,7 @@ struct DropTest {
         precondition(reconfigured.pdfEngine == .fast && reconfigured.phase == .queued)
         precondition(reconfigured.result == nil && reconfigured.bookDir == nil && reconfigured.done == 0)
         precondition(reconfigured.reviewPages == nil && reconfigured.retainedPages == nil)
+        precondition(reconfigured.reviewBadge == nil && reconfigured.qualityReport == nil)
         precondition(worst < 0.2)
         print(String(format: "OK: five pause/resume cycles, queue reopen, cancel and serial launch. Deep stayed pinned, legacy PDF used fast, and EPUB received no engine. Worst Pause handler %.3f ms.", worst * 1000))
     }

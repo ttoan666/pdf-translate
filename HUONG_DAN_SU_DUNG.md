@@ -26,7 +26,10 @@
 1. Chọn **Fast** nếu muốn giữ tọa độ của hình, chữ và công thức trên trang gốc. Fast đo bề rộng thật của chữ để dàn lại dòng bị tràn. Với các dòng Noto Serif chồng nhau, ứng dụng kiểm tra khoảng trống quanh ảnh, đường kẻ, liên kết và phương trình trước khi dịch chuyển chữ.
 2. Chọn **Deep** nếu bài báo có nhiều cột, phân số, ma trận hoặc ảnh quét. [Thiết lập Chromium và nguồn đọc trang](HUONG_DAN_CAI_DAT.md#dùng-pdf-deep) trước khi chạy. Deep khóa công thức và mã đã nhận diện trong lúc dịch, kiểm tra số phương trình và đo kích thước sau khi dàn trang. Trang có thể cao hơn bản gốc. Ảnh trang có thể được gửi tới nguồn Vision đã chọn và lần đọc lại có thể phát sinh chi phí.
 3. Chọn xuất song ngữ và thử một đoạn ngắn. Đối chiếu chỉ số trên, chỉ số dưới, dấu âm, số phương trình và các dòng sát hình. Nếu thấy **Kiểm tra … trang**, số trang được tính theo vị trí trong PDF gốc, bắt đầu từ 1, kể cả khi chỉ dịch một khoảng trang. Di chuột lên dòng cảnh báo để xem đủ danh sách.
-4. Trong thư mục kết quả, bấm **⌘⇧.** để hiện thư mục ẩn `.work`. Mở báo cáo `quality-<chế độ>.json`. Trường `pages_to_review` liệt kê trang cần đọc lại. Trong `pages`, xem `before`, `actions`, `after` và `deep_qa.issues` nếu dùng Deep. Trên dòng lệnh, sự kiện `done` có thêm `source_retained_pages` cho biết trang còn vùng hoặc toàn bộ nội dung gốc.
+4. Sau khi xuất, bấm nút hình **tờ giấy có kính lúp** trên dòng tài liệu để chọn báo cáo trong Finder. Bạn cũng có thể mở thư mục kết quả, bấm **⌘⇧.** để hiện tệp ẩn và mở `.work/quality-<chế độ>.json`. Trường `pages_to_review` liệt kê trang cần đọc lại. Trong `pages`, xem `before`, `actions`, `after` và `deep_qa.issues` nếu dùng Deep. Trên dòng lệnh, sự kiện `done` có thêm `source_retained_pages` cho biết trang còn vùng hoặc toàn bộ nội dung gốc.
+5. Cảnh báo **Kiểm tra … đoạn** xuất hiện khi Fast giữ lại một số đoạn gốc nhưng chưa xác định được trang cần kiểm tra. Xem `unresolved_segments` và những mục có `status` là `unresolved` trong `segments`. Tìm mục cùng `chapter_id` và `source_sha256` để xem mã lỗi. Mã `segment_id` có thể lặp lại giữa các lượt gửi. Báo cáo không lưu nguyên văn đoạn dịch.
+
+Fast đếm các đoạn nguồn khác nhau đã được bộ dịch xử lý, bỏ qua lượt kiểm tra kết nối. Hai dòng chỉ khác dấu phép tính, chỉ số hoặc số trang vẫn được tính riêng. Nếu cùng một đoạn xuất hiện nhiều lần mà có lần phải giữ nguyên, báo cáo tính đoạn đó vào nhóm cần kiểm tra. Deep đếm theo trang. Hãy xem thêm `rendered_source_blocks` và `pages_to_review` vì một đoạn dịch thành công vẫn có thể không vừa vùng in.
 
 | Dấu hiệu trong báo cáo | Cách đọc |
 | --- | --- |
@@ -35,6 +38,8 @@
 | `index_notation_changed` | Cần đối chiếu chỉ số trên hoặc dưới. Fast khôi phục những dạng Unicode có cách viết duy nhất. Nếu bản gốc dùng cả x2 và x₂, hãy kiểm tra thủ công. |
 | `restore_equation` | Đã đưa công thức gốc trở lại vị trí cũ, kể cả số phương trình nếu nhận diện được. Với `equation_changed`, `missing_strokes` đếm các nét thẳng bị thiếu, chẳng hạn gạch phân số hoặc ngoặc ma trận. |
 | `changed_number`, `changed_measurement`, `changed_citation`, `invalid_placeholders` | Phản hồi làm thay đổi số liệu, đơn vị đo, trích dẫn hoặc ký hiệu bảo vệ. Khi hết lượt sửa mà vẫn còn lỗi, Fast giữ đoạn gốc và Deep giữ trang gốc. |
+| `inline_equation_changed` | Fast phát hiện biểu thức trong câu bị thiếu hoặc thay đổi trên trang đã xuất. Đối chiếu với bản gốc ở vị trí `bbox` trong `before_source_fallback`. |
+| `changed_math` | Deep phát hiện công thức thay đổi. Kiểm tra cả biểu thức viết bằng chữ thường trong câu, chẳng hạn `x = a + b` và `P = A / (B + C)`. |
 | `retain_source_region`, `retain_source_page` | Còn nội dung gốc ở vùng hoặc trang này. Nên thử lại riêng trang bằng chế độ khác. |
 | `missing_equation_number`, `math_render_failed`, `invalid_protected_markdown` | Cần đối chiếu vì thiếu số phương trình, công thức khó hiển thị hoặc model làm hỏng ký hiệu bảo vệ. |
 
@@ -44,7 +49,19 @@ Muốn thử lại trang 2 đến 4 và giữ riêng kết quả mới, chạy l
 .venv/bin/python batch_translate.py --file "./tai-lieu.pdf" --pages 2-4 --qa-pass thu-cong-thuc --pdf-engine fast --output-mode dual --stop ./logs/stop.request
 ```
 
+Fast bảo vệ các biểu thức ngắn trong đoạn văn có bố cục đơn giản. Đoạn có mã lập trình, liên kết, phông toán chuyên biệt hoặc nhiều cột chung một khung có thể được chuyển cho bộ đọc PDF xử lý trực tiếp. Với công thức phức tạp, kiểm tra cả dấu phép tính, thứ tự biến và chỉ số trong bản song ngữ.
+
 Ứng dụng đối chiếu các đơn vị thường gặp, gồm cả `m/s²`, `kg/m³`, `μV` và `kN`. Việc đổi đơn vị hoặc viết tên đơn vị thành chữ có thể khiến bản dịch bị giữ lại để kiểm tra. Các bộ lọc có thể bỏ sót ký hiệu trong ảnh quét mờ, bảng dày, phông lạ hoặc công thức không đánh số. Trạng thái `PASS` chỉ cho biết những phép kiểm tra đã chạy không phát hiện lỗi.
+
+## Thuật ngữ xử lý tín hiệu Anh – Việt
+
+Với tài liệu về cảm biến hoặc bộ lọc, có thể dùng thêm [32 thuật ngữ xử lý tín hiệu](glossaries/signal-processing-en-vi.csv). Trong phần `[translation]` của `config.toml`, thay dòng `glossaries` hiện có bằng dòng dưới đây. Nếu đã có tệp riêng, giữ đường dẫn của tệp đó trong danh sách.
+
+```toml
+glossaries = "glossary.csv,glossaries/signal-processing-en-vi.csv"
+```
+
+Ví dụ, `spike` được dịch là “xung nhọn” và `window` là “cửa sổ”. Khi dịch tài liệu lĩnh vực khác, gỡ đường dẫn bổ sung để tránh áp nhầm nghĩa. Đổi bảng thuật ngữ có thể khiến ứng dụng phải dịch lại. Hãy dùng **Thử trước** để kiểm tra cách dùng từ và số liệu.
 
 ## Quản lý Ollama & giải phóng RAM
 
