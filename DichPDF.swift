@@ -8,23 +8,23 @@ enum OutputMode: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var label: String {
         switch self {
-        case .mono: return "Chỉ tiếng Việt"
-        case .dual: return "Chỉ song ngữ"
-        case .both: return "Cả hai"
+        case .mono: return tr("Translation only")
+        case .dual: return tr("Bilingual only")
+        case .both: return tr("Both")
         }
     }
     var epubLabel: String {
         switch self {
-        case .dual: return "Song ngữ (-dual.epub)"
-        case .mono: return "Đơn ngữ (-vi.epub)"
-        case .both: return "Cả hai"
+        case .dual: return tr("Bilingual EPUB")
+        case .mono: return tr("Translated EPUB")
+        case .both: return tr("Both")
         }
     }
     var printOptionLabel: String {
         switch self {
-        case .mono: return "Chỉ ngôn ngữ đích (Đơn ngữ)"
-        case .dual: return "Song ngữ"
-        case .both: return "Cả hai"
+        case .mono: return tr("Translation only")
+        case .dual: return tr("Bilingual")
+        case .both: return tr("Both")
         }
     }
 }
@@ -34,54 +34,105 @@ enum PDFEngine: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var label: String {
         switch self {
-        case .fast: return "Nhanh · Giữ bố cục"
-        case .deep: return "Dịch kỹ · Dựng PDF sạch"
+        case .fast: return tr("Fast · Keep the layout")
+        case .deep: return tr("Deep · Rebuild the PDF")
         }
     }
     var shortLabel: String {
         switch self {
-        case .fast: return "Nhanh"
-        case .deep: return "Dịch kỹ"
+        case .fast: return tr("Fast")
+        case .deep: return tr("Deep")
         }
     }
 }
 
-enum SourceLanguage: String, Codable, CaseIterable, Identifiable {
-    case en, auto, ja, zh, vi, fr, de
+enum AppLanguage: String, CaseIterable, Codable, Identifiable {
+    case auto, en, vi, zh, ja, ko, ru, hi, es, pt, fr, de, it, nl, pl, uk, tr, id, ms, th, el, sv, da, cs, ro, hu
     var id: Self { self }
+    static let targets = allCases.filter { $0 != .auto }
+    var identifier: String { self == .zh ? "zh-Hans" : rawValue }
+    var nativeName: String {
+        if self == .zh { return "简体中文" }
+        return Locale(identifier: identifier).localizedString(forLanguageCode: rawValue) ?? rawValue
+    }
     var label: String {
-        switch self {
-        case .en: return "Tiếng Anh (en)"
-        case .auto: return "Tự động (auto)"
-        case .ja: return "Tiếng Nhật (ja)"
-        case .zh: return "Tiếng Trung (zh)"
-        case .vi: return "Tiếng Việt (vi)"
-        case .fr: return "Tiếng Pháp (fr)"
-        case .de: return "Tiếng Đức (de)"
-        }
+        if self == .auto { return AppStrings.text("Detect automatically") }
+        let locale = Locale(identifier: AppStrings.language.identifier)
+        let name = self == .zh ? locale.localizedString(forIdentifier: identifier)
+                                : locale.localizedString(forLanguageCode: rawValue)
+        return "\(name ?? nativeName) (\(rawValue))"
     }
 }
 
-enum TargetLanguage: String, Codable, CaseIterable, Identifiable {
-    case vi, en, ja, zh
-    var id: Self { self }
-    var label: String {
-        switch self {
-        case .vi: return "Tiếng Việt (vi)"
-        case .en: return "Tiếng Anh (en)"
-        case .ja: return "Tiếng Nhật (ja)"
-        case .zh: return "Tiếng Trung (zh)"
+// Swift and the Python workers share the same UTF-8 catalogues. English
+// source strings are also the fallback if a catalogue is missing or damaged.
+enum AppStrings {
+    private static let lock = NSLock()
+    private static var selected: AppLanguage = .en
+    private static var messages: [String: String] = [:]
+    private static let slot = try! NSRegularExpression(pattern: #"\{([0-9]+)\}"#)
+
+    static var language: AppLanguage {
+        get { lock.withLock { selected } }
+        set {
+            let code = newValue == .auto ? AppLanguage.en : newValue
+            let table = load(code)
+            lock.withLock {
+                selected = code
+                messages = table
+            }
         }
     }
+
+    static func load(_ code: AppLanguage) -> [String: String] {
+        guard code != .en && code != .auto else { return [:] }
+        #if PDF_TRANSLATE_TEST
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        #else
+        guard let directory = Bundle.main.resourceURL else { return [:] }
+        #endif
+        let url = directory.appendingPathComponent("locales/\(code.rawValue).json")
+        guard let data = try? Data(contentsOf: url),
+              let table = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return table
+    }
+
+    static func text(_ english: String, _ args: [Any] = []) -> String {
+        let template = lock.withLock { messages[english] ?? english }
+        guard !args.isEmpty else { return template.isEmpty ? english : template }
+        // Resolve indices in the original template only. File names can contain
+        // braces and percent signs and must never become formatting instructions.
+        func render(_ text: String) -> String? {
+            let raw = text as NSString
+            let matches = slot.matches(in: text, range: NSRange(location: 0, length: raw.length))
+            let indices = matches.compactMap { Int(raw.substring(with: $0.range(at: 1))) }
+            guard indices.sorted() == Array(args.indices) else { return nil }
+            let result = NSMutableString(string: text)
+            for (match, index) in zip(matches, indices).reversed() {
+                result.replaceCharacters(in: match.range, with: String(describing: args[index]))
+            }
+            return result as String
+        }
+        return render(template) ?? render(english) ?? english
+    }
 }
+
+private func tr(_ english: String, _ args: Any...) -> String {
+    AppStrings.text(english, args)
+}
+
+private func oneDecimal(_ value: Double) -> String {
+    value.formatted(.number.locale(Locale(identifier: AppStrings.language.identifier)).precision(.fractionLength(1)))
+}
+
 
 enum EpubMode: String, Codable, CaseIterable, Identifiable {
     case dual, mono
     var id: Self { self }
     var label: String {
         switch self {
-        case .dual: return "Song ngữ"
-        case .mono: return "Đơn ngữ"
+        case .dual: return tr("Bilingual")
+        case .mono: return tr("Translation only")
         }
     }
     var outputMode: OutputMode {
@@ -94,9 +145,9 @@ enum Cost: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var label: String {
         switch self {
-        case .unconfirmed: return "Chưa xác nhận"
-        case .free: return "Tôi xác nhận đây là Free Tier"
-        case .paid: return "Tôi cho phép API có thể tính phí"
+        case .unconfirmed: return tr("Unconfirmed")
+        case .free: return tr("I confirm this is a free tier")
+        case .paid: return tr("I authorize API charges")
         }
     }
 }
@@ -110,14 +161,14 @@ enum Route: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var label: String {
         switch self {
-        case .cloud: return "SiliconFlow Free (Đám mây)"
-        case .ollama: return "Dịch trên Mac (Ollama)"
+        case .cloud: return tr("SiliconFlow Free (cloud)")
+        case .ollama: return tr("Ollama on this Mac")
         }
     }
 }
 
 enum SettingsTab: Hashable {
-    case api, local
+    case api, local, languages, setup
 }
 
 enum LocalModel: String, Codable, CaseIterable, Identifiable {
@@ -127,8 +178,8 @@ enum LocalModel: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var size: String {
         switch self {
-        case .small: return "3,3 GB"
-        case .medium: return "8,1 GB"
+        case .small: return "\(oneDecimal(3.3)) GB"
+        case .medium: return "\(oneDecimal(8.1)) GB"
         case .large: return "17 GB"
         }
     }
@@ -177,14 +228,37 @@ struct Provider: Codable, Identifiable, Equatable {
         }
     }
 
+    static func validID(_ id: String) -> Bool {
+        (1...80).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+        }
+    }
+
+    static func validURL(_ raw: String) -> Bool {
+        guard !raw.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "\\" }),
+              let parts = URLComponents(string: raw),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              (1...65535).contains(parts.port ?? 443), parts.url != nil else { return false }
+        return scheme == "https" ||
+            (scheme == "http" && ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host))
+    }
+
     var isFreePreset: Bool { id == "siliconflow-free" }
+    var displayName: String {
+        if id.hasPrefix("custom") && name == Provider.custom.name {
+            return tr("Custom OpenAI-compatible provider")
+        }
+        return name
+    }
 
     static let freePresets = [
         Provider(id: "siliconflow-free", name: "SiliconFlow Free", url: "",
                  model: "server-default", qps: 4, enabled: true, cost: .free),
     ]
 
-    static let custom = Provider(id: "custom", name: "OpenAI-compatible tùy chỉnh", url: "", model: "", qps: 2)
+    static let custom = Provider(id: "custom", name: "Custom OpenAI-compatible provider", url: "", model: "", qps: 2)
 
     static let templates = freePresets + [
         Provider(id: "deepinfra", name: "DeepInfra (DeepSeek-V3.2)",
@@ -195,13 +269,19 @@ struct Provider: Codable, Identifiable, Equatable {
                  url: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-2.5-flash", qps: 2),
         Provider(id: "openai", name: "OpenAI GPT",
                  url: "https://api.openai.com/v1", model: "gpt-4.1-mini", qps: 2),
-        Provider(id: "gemini-pro", name: "Gemini · tín dụng Google AI Pro",
+        Provider(id: "gemini-pro", name: "Gemini Pro",
                  url: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-2.5-pro", qps: 2),
         custom,
     ]
 }
 
 struct Settings: Codable {
+    var interfaceLanguage: AppLanguage = .en
+    var defaultSource: AppLanguage = .auto
+    var defaultTarget: AppLanguage = .en
+    var validLanguages: Bool {
+        interfaceLanguage != .auto && defaultTarget != .auto && defaultSource != defaultTarget
+    }
     var freeOnly = true
     var mode = OutputMode.mono
     var pdfEngine: PDFEngine? = .fast
@@ -220,12 +300,20 @@ struct Settings: Codable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
+        case interfaceLanguage, defaultSource, defaultTarget
         case freeOnly, mode, pdfEngine, epubMode, providers, workers, batchPages, maxSwitches, allowPaidFallback, unattendedMode
         case route, ollamaModel, ollamaWorkers, autoUnloadOllama
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        interfaceLanguage = (try? c.decode(AppLanguage.self, forKey: .interfaceLanguage)) ?? .en
+        if interfaceLanguage == .auto { interfaceLanguage = .en }
+        // Existing installations and unfinished jobs originally used en → vi.
+        defaultSource = (try? c.decode(AppLanguage.self, forKey: .defaultSource)) ?? .en
+        defaultTarget = (try? c.decode(AppLanguage.self, forKey: .defaultTarget)) ?? .vi
+        if defaultTarget == .auto { defaultTarget = .en }
+        if defaultSource == defaultTarget { defaultSource = .auto }
         freeOnly = (try? c.decodeIfPresent(Bool.self, forKey: .freeOnly)) ?? true
         if let rawMode = try? c.decodeIfPresent(String.self, forKey: .mode),
            let parsedMode = OutputMode(rawValue: rawMode) {
@@ -289,7 +377,7 @@ struct ChapterProgress: Codable, Identifiable, Equatable {
         let idx = (try? c.decodeIfPresent(Int.self, forKey: .index)) ?? 1
         index = idx
         id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? "ch-\(idx)"
-        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "Chương \(idx)"
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? tr("Chapter {0}", idx)
         startPage = (try? c.decodeIfPresent(Int.self, forKey: .startPage)) ?? idx
         endPage = (try? c.decodeIfPresent(Int.self, forKey: .endPage)) ?? startPage
         pages = (try? c.decodeIfPresent(Int.self, forKey: .pages)) ?? max(1, endPage - startPage + 1)
@@ -304,17 +392,17 @@ struct ChapterProgress: Codable, Identifiable, Equatable {
         switch status {
         case "done":
             if let dur = durationSeconds, dur > 0 {
-                return String(format: "Đã xong · %.1fs", dur)
+                return tr("Completed · {0} s", oneDecimal(dur))
             }
-            return "Đã xong"
+            return tr("Completed")
         case "running":
-            return "Đang dịch…"
+            return tr("Translating…")
         case "skipped":
-            return "Đã bỏ qua"
+            return tr("Skipped")
         case "failed":
-            return "Lỗi"
+            return tr("Error")
         default:
-            return "Chờ dịch"
+            return tr("Waiting to translate")
         }
     }
 }
@@ -329,20 +417,20 @@ enum JobPhase: String, Codable, CaseIterable {
 
     var label: String {
         switch self {
-        case .queued: return "Đang chờ"
-        case .preparing: return "Chuẩn bị"
-        case .analyzingLayout: return "Phân tích bố cục"
-        case .extractingGlossary: return "Trích xuất thuật ngữ"
-        case .translating: return "Dịch văn bản"
-        case .pausing: return "Đang tạm dừng an toàn"
-        case .paused: return "Đã tạm dừng"
-        case .resuming: return "Khôi phục checkpoint"
-        case .retrying: return "Đang thử lại API"
-        case .rendering: return "Dàn trang và xuất tệp"
-        case .completed: return "Hoàn tất"
-        case .failed: return "Cần xử lý lỗi"
-        case .cancelling: return "Đang hủy"
-        case .cancelled: return "Đã hủy"
+        case .queued: return tr("Queued")
+        case .preparing: return tr("Preparing")
+        case .analyzingLayout: return tr("Analyzing the layout")
+        case .extractingGlossary: return tr("Extracting terms")
+        case .translating: return tr("Translating text")
+        case .pausing: return tr("Pausing safely")
+        case .paused: return tr("Paused")
+        case .resuming: return tr("Restoring progress")
+        case .retrying: return tr("Retrying the API request")
+        case .rendering: return tr("Creating output files")
+        case .completed: return tr("Completed")
+        case .failed: return tr("Needs attention")
+        case .cancelling: return tr("Canceling")
+        case .cancelled: return tr("Canceled")
         }
     }
 
@@ -395,8 +483,8 @@ struct PDFJob: Codable, Identifiable {
     var formatLabel: String { isEpub ? "EPUB" : "PDF" }
     var reviewBadge: String? {
         guard result != nil, !isEpub else { return nil }
-        if let pages = reviewPages, !pages.isEmpty { return "Kiểm tra \(pages.count) trang" }
-        if let n = unresolvedSegments, n > 0 { return "Kiểm tra \(n) đoạn" }
+        if let pages = reviewPages, !pages.isEmpty { return tr("Pages to review · {0}", pages.count) }
+        if let n = unresolvedSegments, n > 0 { return tr("Segments to review · {0}", n) }
         return nil
     }
     var qualityReport: URL? {
@@ -413,15 +501,14 @@ struct PDFJob: Codable, Identifiable {
     var languageBadge: String? {
         let src = (langIn ?? "en").uppercased()
         let dst = (langOut ?? "vi").uppercased()
-        guard src != "EN" || dst != "VI" else { return nil }
         return "\(src) → \(dst)"
     }
 
     var scopeSummary: String? {
         if !isEpub {
-            if let spec = pageRangeSpec, !spec.isEmpty { return "Trang \(spec)" }
+            if let spec = pageRangeSpec, !spec.isEmpty { return tr("Pages · {0}", spec) }
         } else if let indices = selectedChapterIndices, !indices.isEmpty {
-            return "\(indices.count) chương chọn"
+            return tr("Selected chapters · {0}", indices.count)
         }
         return nil
     }
@@ -664,7 +751,7 @@ final class Controller: ObservableObject {
     static func validatePageRanges(_ spec: String, maxPage: Int?) -> (normalized: String?, error: String?) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return (nil, "Vui lòng nhập dải trang (ví dụ: 1-5 hoặc 1-50, 120-150).")
+            return (nil, tr("Enter a page range such as 1-5 or 1-50, 120-150."))
         }
         var intervals: [(Int, Int)] = []
         for rawPart in trimmed.split(separator: ",") {
@@ -672,30 +759,30 @@ final class Controller: ObservableObject {
             if token.isEmpty { continue }
             let bounds = token.split(separator: "-", omittingEmptySubsequences: false)
             if bounds.count > 2 {
-                return (nil, "Dải trang '\(token)' không hợp lệ.")
+                return (nil, tr("Invalid page range “{0}”.", token))
             }
             guard let start = Int(bounds[0].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                return (nil, "Số trang không hợp lệ: '\(token)'.")
+                return (nil, tr("Invalid page number “{0}”.", token))
             }
             let end: Int
             if bounds.count == 2 {
                 guard let parsedEnd = Int(bounds[1].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                    return (nil, "Số trang không hợp lệ: '\(token)'.")
+                    return (nil, tr("Invalid page number “{0}”.", token))
                 }
                 end = parsedEnd
             } else {
                 end = start
             }
             if start < 1 || end < start {
-                return (nil, "Khoảng trang '\(token)' phải theo thứ tự Từ <= Đến và >= 1.")
+                return (nil, tr("Range “{0}” must start at 1 or later and end at or after its start.", token))
             }
             if let maxPage, maxPage > 0, end > maxPage {
-                return (nil, "Trang \(end) vượt quá tổng số trang (\(maxPage)) của tài liệu.")
+                return (nil, tr("Page {0} exceeds the document length of {1} pages.", end, maxPage))
             }
             intervals.append((start, end))
         }
         if intervals.isEmpty {
-            return (nil, "Vui lòng nhập ít nhất 1 trang hợp lệ.")
+            return (nil, tr("Enter at least one valid page."))
         }
         intervals.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
         var merged: [(Int, Int)] = [intervals[0]]
@@ -753,7 +840,7 @@ final class Controller: ObservableObject {
                                                     attributes: [.posixPermissions: 0o700])
         } catch {
             preparationFailed = true
-            message = "Không tạo được thư mục .app-state: \(error.localizedDescription)"
+            message = tr("Could not create the app data folder. {0}", error.localizedDescription)
             return
         }
 
@@ -768,9 +855,19 @@ final class Controller: ObservableObject {
                 settings = Settings()
             }
         }
-        settings.providers.removeAll { $0.id == "bilibili-free" }
+        AppStrings.language = settings.interfaceLanguage
+        var knownIDs = Set<String>()
+        settings.providers.removeAll {
+            !Provider.validID($0.id) || $0.id == "bilibili-free" || !knownIDs.insert($0.id).inserted
+        }
+        // Preserve the routes chosen by CLI users. A missing built-in can
+        // be offered for testing without enabling it on an existing install.
         let missing = Provider.freePresets.filter { preset in
             !settings.providers.contains(where: { $0.id == preset.id })
+        }.map { preset in
+            var value = preset
+            value.enabled = false
+            return value
         }
         settings.providers.insert(contentsOf: missing, at: 0)
         if !settings.providers.contains(where: { $0.id == "deepseek" }) {
@@ -813,15 +910,8 @@ final class Controller: ObservableObject {
         }
 
         refreshChecks()
-        if !settings.providers.contains(where: \.enabled),
-           sourceChecks.contains("siliconflow-free"),
-           let sfIdx = settings.providers.firstIndex(where: { $0.id == "siliconflow-free" }) {
-            settings.providers[sfIdx].enabled = true
-            settings.providers[sfIdx].qps = 4
-            try? savePrivate(JSONEncoder().encode(settings), to: settingsFile)
-        }
         if jobs.contains(where: { $0.result == nil && ($0.chaptersDone > 0 || $0.done > 0) }) {
-            message = "Có tài liệu đang dở. Bấm Tiếp tục để dịch tiếp đúng chương còn thiếu."
+            message = tr("Unfinished documents found. Select Resume to continue from the saved chapter.")
         }
         if autoPollOllama && pythonURL() != nil {
             manage("ollama-status", silent: true)
@@ -848,34 +938,80 @@ final class Controller: ObservableObject {
         preparationFailed = false
     }
 
-    func keyExists(_ id: String) -> Bool {
-        FileManager.default.fileExists(atPath: root.appendingPathComponent("keys/\(id)").path)
+    // Look up only regular, owner-private files below the real keys directory.
+    // A saved key is reusable exclusively at its original endpoint.
+    private func keyPath(_ id: String) -> URL? {
+        guard Provider.validID(id) else { return nil }
+        let folder = root.appendingPathComponent("keys", isDirectory: true)
+        var info = stat()
+        if lstat(folder.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return nil }
+        } else if errno != ENOENT { return nil }
+        return folder.appendingPathComponent(id)
     }
 
-    func removeKey(_ id: String) {
-        try? FileManager.default.removeItem(at: root.appendingPathComponent("keys/\(id)"))
+    func keyExists(_ id: String, for url: String? = nil) -> Bool {
+        guard let path = keyPath(id) else { return false }
+        let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7777 == 0o600, info.st_uid == getuid(),
+              (1...16384).contains(info.st_size),
+              let data = try? handle.read(upToCount: 16385),
+              let value = try? JSONDecoder().decode([String: String].self, from: data),
+              let key = value["key"], !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let savedURL = value["url"] else { return false }
+        return url == nil || savedURL == url
+    }
+
+    func removeKey(_ id: String) throws {
+        guard let path = keyPath(id) else { throw CocoaError(.fileWriteNoPermission) }
+        // unlink refuses directories and never follows a final symlink.
+        if unlink(path.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     var activeCloudSummary: String {
         for p in settings.providers where p.enabled {
-            if p.isFreePreset { return p.name }
+            if p.isFreePreset {
+                if sourceChecks.contains(p.id) { return p.name }
+                continue
+            }
             if settings.freeOnly && p.cost != .free { continue }
-            if !settings.freeOnly && p.cost == .unconfirmed { continue }
-            return p.name
+            if p.cost == .unconfirmed || (p.id == "gemini-pro" && p.cost != .paid) { continue }
+            if keyExists(p.id, for: p.url) { return p.displayName }
         }
-        return "SiliconFlow Free"
+        return tr("Not verified")
     }
 
     var currentRouteSummary: String {
         if (settings.route ?? .cloud) == .ollama {
-            return "Dịch trên Mac (Ollama · \(selectedOllamaModel.rawValue))"
+            return tr("Ollama on this Mac · {0}", selectedOllamaModel.rawValue)
         }
-        return "API Đám mây (\(activeCloudSummary))"
+        return tr("Cloud API · {0}", activeCloudSummary)
+    }
+
+    func setInterfaceLanguage(_ language: AppLanguage) {
+        guard !running && !managementBusy, language != .auto, settings.interfaceLanguage != language else { return }
+        var draft = settings
+        draft.interfaceLanguage = language
+        do { try saveSettings(draft, keys: [:]) }
+        catch { message = tr("Could not save settings or the key. {0}", error.localizedDescription) }
     }
 
     func saveSettings(_ draft: Settings, keys: [String: String]) throws {
+        guard draft.validLanguages else {
+            throw NSError(domain: "PDFTranslate", code: 1,
+                         userInfo: [NSLocalizedDescriptionKey: tr("Choose different source and target languages.")])
+        }
         var normalized = draft
         normalized.providers.removeAll { $0.id == "bilibili-free" }
+        guard normalized.providers.allSatisfy({ Provider.validID($0.id) }),
+              Set(normalized.providers.map(\.id)).count == normalized.providers.count else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         normalized.ollamaWorkers = min(2, max(1, draft.ollamaWorkers ?? 1))
         if normalized.epubMode == nil { normalized.epubMode = .dual }
         if normalized.route == nil { normalized.route = .cloud }
@@ -884,11 +1020,23 @@ final class Controller: ObservableObject {
             let pid = normalized.providers[idx].id
             let value = keys[pid, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty {
-                try savePrivate(JSONEncoder().encode(["url": normalized.providers[idx].url, "key": value]),
-                                to: root.appendingPathComponent("keys/\(pid)"))
+                let provider = normalized.providers[idx]
+                guard Provider.validURL(provider.url), let path = keyPath(pid) else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                let data = try JSONEncoder().encode(["url": provider.url, "key": value])
+                guard data.count <= 16384, !value.contains(where: { $0.isNewline }) else {
+                    throw CocoaError(.fileWriteInapplicableStringEncoding)
+                }
+                try savePrivate(data, to: path)
             }
         }
         try savePrivate(JSONEncoder().encode(normalized), to: state.appendingPathComponent("settings.json"))
+        if AppStrings.language != normalized.interfaceLanguage {
+            AppStrings.language = normalized.interfaceLanguage
+            message = ""
+            managementMessage = ""
+        }
         settings = normalized
     }
 
@@ -897,7 +1045,7 @@ final class Controller: ObservableObject {
         draft.mode = mode
         settings.mode = mode
         do { try saveSettings(draft, keys: [:]) }
-        catch { message = "Không lưu được chế độ xuất PDF: \(error.localizedDescription)" }
+        catch { message = tr("Could not save the PDF output mode. {0}", error.localizedDescription) }
     }
 
     func setPDFEngine(_ engine: PDFEngine) {
@@ -913,9 +1061,9 @@ final class Controller: ObservableObject {
         if updatedQueued { saveQueue() }
         do {
             try saveSettings(draft, keys: [:])
-            message = "Đã chọn chế độ dịch PDF: \(engine.label)."
+            message = tr("PDF translation mode set to {0}.", engine.label)
         } catch {
-            message = "Không lưu được chế độ dịch PDF: \(error.localizedDescription)"
+            message = tr("Could not save the PDF translation mode. {0}", error.localizedDescription)
         }
     }
 
@@ -924,7 +1072,7 @@ final class Controller: ObservableObject {
         draft.epubMode = epubMode
         settings.epubMode = epubMode
         do { try saveSettings(draft, keys: [:]) }
-        catch { message = "Không lưu được chế độ xuất EPUB: \(error.localizedDescription)" }
+        catch { message = tr("Could not save the EPUB output mode. {0}", error.localizedDescription) }
     }
 
     func setRoute(_ route: Route) {
@@ -942,13 +1090,13 @@ final class Controller: ObservableObject {
         do {
             try saveSettings(draft, keys: [:])
             if !running {
-                message = "Đã chuyển sang chế độ \(currentRouteSummary)."
+                message = tr("Switched to {0}.", currentRouteSummary)
             }
             if route == .ollama && !running {
                 manage("ollama-status", silent: true)
             }
         } catch {
-            message = "Không lưu được nguồn dịch: \(error.localizedDescription)"
+            message = tr("Could not save the translation provider. {0}", error.localizedDescription)
         }
     }
 
@@ -990,20 +1138,20 @@ final class Controller: ObservableObject {
 
     var ollamaStatusSummary: String {
         if running && (settings.route ?? .cloud) == .ollama {
-            return "Ollama: Đang dịch bằng \(selectedOllamaModel.rawValue) (~7.3 GB RAM)"
+            return tr("Ollama is translating with {0}", selectedOllamaModel.rawValue)
         }
         if !localConnected {
-            return "Ollama: Chưa bật"
+            return tr("Ollama is off")
         }
         if !localLoaded.isEmpty {
             let names = localLoaded.joined(separator: ", ")
             if localRamMB > 0 {
                 let gb = Double(localRamMB) / 1024.0
-                return String(format: "Ollama: Đang chạy · Đang nạp %@ (%.1f GB RAM)", names, gb)
+                return tr("Ollama is running · {0} loaded · {1} GB RAM", names, oneDecimal(gb))
             }
-            return "Ollama: Đang chạy · Đang nạp \(names)"
+            return tr("Ollama is running · {0} loaded", names)
         }
-        return "Ollama: Đang chạy · RAM đã giải phóng"
+        return tr("Ollama is running · Memory released")
     }
 
     func startOrOpenOllama() {
@@ -1029,7 +1177,7 @@ final class Controller: ObservableObject {
             guard !running, !managementBusy else { return }
         }
         guard let python = pythonURL() else {
-            if !silent { managementMessage = "Thiếu môi trường pdf2zh_next 2.10.2." }
+            if !silent { managementMessage = tr("The required Python environment is missing.") }
             return
         }
         if isBackgroundStatus {
@@ -1040,18 +1188,20 @@ final class Controller: ObservableObject {
         }
         if !silent {
             switch action {
-            case "ollama-status": managementMessage = "Đang kiểm tra kết nối Ollama…"
-            case "ollama-start": managementMessage = "Đang bật dịch vụ Ollama…"
-            case "ollama-stop": managementMessage = "Đang giải phóng RAM Ollama…"
-            default: managementMessage = "Đang xử lý…"
+            case "ollama-status": managementMessage = tr("Checking the Ollama connection…")
+            case "ollama-start": managementMessage = tr("Starting Ollama…")
+            case "ollama-stop": managementMessage = tr("Releasing Ollama memory…")
+            default: managementMessage = tr("Working…")
             }
         }
         let process = Process()
         process.executableURL = python
         process.arguments = [root.appendingPathComponent("batch_translate.py").path,
                              "--root", root.path, "--action", action, "--value", value]
+        var reportedError = false
         readWorker(process, receive: { [weak self] event in
                 guard let self else { return }
+                if event.event == "error" { reportedError = true }
                 switch event.event {
                 case "ollama-status":
                     self.localConnected = event.connected ?? false
@@ -1060,8 +1210,8 @@ final class Controller: ObservableObject {
                     self.localLoaded = event.loaded ?? []
                     self.localRamMB = event.ram_mb ?? 0
                     if !silent {
-                        self.managementMessage = self.localConnected ? "Đã kết nối Ollama." :
-                            "Chưa kết nối. Bấm Bật Ollama rồi Làm mới."
+                        self.managementMessage = self.localConnected ? tr("Connected to Ollama.") :
+                            tr("Start Ollama and refresh to connect.")
                     }
                 case "management-done", "management-progress", "error":
                     let msg = event.message ?? ""
@@ -1081,8 +1231,8 @@ final class Controller: ObservableObject {
                     self.managementFraction = nil
                 }
                 self.refreshChecks()
-                if !isBackgroundStatus && status != 0 && self.managementMessage.hasPrefix("Đang ") {
-                    self.managementMessage = "Không chạy được thao tác. Kiểm tra trình dịch hoặc kết nối."
+                if !isBackgroundStatus && status != 0 && !reportedError {
+                    self.managementMessage = tr("Operation failed. Check the translation engine and connection.")
                 }
                 if ["ollama-pull", "ollama-check", "ollama-start", "ollama-stop"].contains(action) {
                     self.manage("ollama-status", silent: true)
@@ -1097,7 +1247,7 @@ final class Controller: ObservableObject {
             do {
                 try Self.writePrivate(JSONEncoder().encode(snapshot), to: target)
             } catch {
-                DispatchQueue.main.async { self?.message = "Không lưu được hàng đợi: \(error.localizedDescription)" }
+                DispatchQueue.main.async { self?.message = tr("Could not save the queue. {0}", error.localizedDescription) }
             }
         }
     }
@@ -1118,7 +1268,7 @@ final class Controller: ObservableObject {
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Thêm tài liệu"
+        panel.prompt = tr("Add documents")
         let inbox = root.appendingPathComponent("input", isDirectory: true)
         panel.directoryURL = FileManager.default.fileExists(atPath: inbox.path) ? inbox : root
         panel.begin { response in
@@ -1143,8 +1293,8 @@ final class Controller: ObservableObject {
                 continue
             }
             var newJob = PDFJob(path: url.path)
-            newJob.langIn = "en"
-            newJob.langOut = "vi"
+            newJob.langIn = settings.defaultSource.rawValue
+            newJob.langOut = settings.defaultTarget.rawValue
             if !newJob.isEpub {
                 newJob.pdfEngine = settings.pdfEngine ?? .fast
             }
@@ -1156,13 +1306,13 @@ final class Controller: ObservableObject {
         if count > 0 { saveQueue() }
         if !running {
             if count > 0 {
-                message = "Đã thêm \(count) tài liệu (PDF/EPUB) vào hàng đợi."
+                message = tr("Documents added to the queue · {0}", count)
             } else if duplicateCount > 0 {
-                message = "Tệp này đã có sẵn trong hàng đợi."
+                message = tr("This file is already in the queue.")
             } else if unsupportedCount > 0 {
-                message = "Chỉ hỗ trợ tệp .pdf hoặc .epub."
+                message = tr("Only PDF and EPUB files are supported.")
             } else {
-                message = "Chọn tệp .pdf hoặc .epub chưa có trong hàng đợi."
+                message = tr("Choose a PDF or EPUB that is not in the queue.")
             }
         }
         if presentOptionsIfSingle, interactiveDialogs, addedJobs.count == 1, let first = addedJobs.first {
@@ -1202,11 +1352,16 @@ final class Controller: ObservableObject {
         startImmediately: Bool
     ) {
         guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
+        guard AppLanguage(rawValue: langIn) != nil, let target = AppLanguage(rawValue: langOut),
+              target != .auto, langIn != langOut else {
+            message = tr("Choose different source and target languages.")
+            return
+        }
         let oldScopeChanged = (jobs[index].pageRangeSpec != pageRangeSpec)
             || (jobs[index].selectedChapterIndices != selectedChapterIndices)
-            || (jobs[index].langIn != langIn)
-            || (jobs[index].langOut != langOut)
-            || (jobs[index].mode != mode)
+            || ((jobs[index].langIn ?? "en") != langIn)
+            || ((jobs[index].langOut ?? "vi") != langOut)
+            || ((jobs[index].mode ?? defaultMode(for: jobs[index])) != mode)
             || (jobs[index].canChangePDFEngine && jobs[index].pdfEngine != pdfEngine)
         jobs[index].langIn = langIn
         jobs[index].langOut = langOut
@@ -1220,7 +1375,8 @@ final class Controller: ObservableObject {
             jobs[index].totalSourcePages = totalSourcePages
         }
         if jobs[index].kind == .preview { jobs[index].kind = .full }
-        if oldScopeChanged && jobs[index].result != nil {
+        if oldScopeChanged {
+            jobs[index].skippedChapterIds = nil
             jobs[index].result = nil
             jobs[index].bookDir = nil
             jobs[index].primaryFile = nil
@@ -1258,7 +1414,7 @@ final class Controller: ObservableObject {
         if startImmediately && !running {
             startJob(jobId)
         } else if !running {
-            message = "Đã lưu tùy chọn dịch cho \(jobs[index].displayTitle)."
+            message = tr("Saved translation options for {0}.", jobs[index].displayTitle)
         }
     }
 
@@ -1310,8 +1466,8 @@ final class Controller: ObservableObject {
         saveQueue()
         if !running {
             message = deleteArtifacts
-                ? "Đã hủy tác vụ và xóa thư mục tạm của \(removed.displayTitle)."
-                : "Đã hủy tác vụ và gỡ khỏi hàng đợi (giữ các phần đã xuất)."
+                ? tr("Canceled the job and deleted temporary files for {0}.", removed.displayTitle)
+                : tr("Removed the job from the queue and kept exported files.")
         }
     }
 
@@ -1348,9 +1504,9 @@ final class Controller: ObservableObject {
                     try? Self.writePrivate(Data("skip:\(chapter.id)".utf8), to: stopFile)
                 }
             }
-            message = "Đang bỏ qua '\(chapter.title)' và chuyển sang phần tiếp theo…"
+            message = tr("Skipping “{0}” and moving to the next chapter…", chapter.title)
         } else if !running {
-            message = "Đã đánh dấu bỏ qua '\(chapter.title)'."
+            message = tr("Marked “{0}” to skip.", chapter.title)
         }
     }
 
@@ -1383,7 +1539,7 @@ final class Controller: ObservableObject {
         for id in removedIDs { expandedJobs.remove(id) }
         saveQueue()
         if !running {
-            message = "Đã dọn gọn danh sách trên giao diện (các tệp đã dịch vẫn giữ nguyên trong thư mục output/)."
+            message = tr("Cleared completed jobs. Exported files are still in the output folder.")
         }
     }
 
@@ -1395,7 +1551,7 @@ final class Controller: ObservableObject {
                 if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
                     target = URL(fileURLWithPath: path, isDirectory: isDir.boolValue)
                 } else {
-                    message = "Tệp hoặc thư mục không còn tồn tại tại: \(path)"
+                    message = tr("The file or folder no longer exists at {0}.", path)
                     return
                 }
             } else {
@@ -1403,21 +1559,21 @@ final class Controller: ObservableObject {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             }
             if !NSWorkspace.shared.open(target) {
-                message = "Không mở được kết quả. Kiểm tra thư mục output/ của dự án."
+                message = tr("Could not open the results. Check the output folder.")
             }
         } catch {
-            message = "Không tạo được thư mục kết quả. Kiểm tra quyền ghi của dự án."
+            message = tr("Could not create the output folder. Check write permissions.")
         }
     }
 
     func openDocumentFile(_ filePath: String) {
         let url = URL(fileURLWithPath: filePath)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            message = "Chưa tìm thấy tệp: \(url.lastPathComponent)"
+            message = tr("File not found at {0}.", url.lastPathComponent)
             return
         }
         if !NSWorkspace.shared.open(url) {
-            message = "Không mở được tệp \(url.lastPathComponent)."
+            message = tr("Could not open {0}.", url.lastPathComponent)
         }
     }
 
@@ -1442,7 +1598,8 @@ final class Controller: ObservableObject {
             let folder = URL(fileURLWithPath: result).standardizedFileURL
             guard URL(fileURLWithPath: stored).deletingLastPathComponent().standardizedFileURL.path == folder.path
             else { return nil }
-            let monoSuffix = "-vi-full.pdf"
+            guard let target = AppLanguage(rawValue: job.langOut ?? "vi"), target != .auto else { return nil }
+            let monoSuffix = "-\(target.rawValue)-full.pdf"
             let dualSuffix = "-dual-full.pdf"
             if wantsDual && mode == .both && stored.hasSuffix(monoSuffix) {
                 let paired = String(stored.dropLast(monoSuffix.count)) + dualSuffix
@@ -1471,8 +1628,8 @@ final class Controller: ObservableObject {
     func openPDF(for job: PDFJob, chapter: ChapterProgress? = nil, dual: Bool = false) {
         guard let file = pdfForJob(job, chapter: chapter, dual: dual) else {
             let isMono = job.mode == .mono || (job.mode == .both && !dual)
-            message = isMono ? "Chưa có bản PDF chỉ tiếng Việt cho mục này." :
-                "Chưa có tệp PDF đúng chế độ của mục này."
+            message = isMono ? tr("The translated PDF is not ready yet.") :
+                tr("No PDF is available for this output mode.")
             return
         }
         openDocumentFile(file)
@@ -1520,7 +1677,7 @@ final class Controller: ObservableObject {
     func start(_ requested: WorkKind? = nil) {
         guard !running else { return }
         if managementBusy {
-            message = "Đang chạy tác vụ kiểm tra/tải model. Vui lòng chờ vài giây rồi bấm lại."
+            message = tr("A model check or download is in progress. Try again shortly.")
             return
         }
         if requested == .full {
@@ -1571,7 +1728,7 @@ final class Controller: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.stopFile == stopFile, self.phase == next else { return }
                     self.phase = previous
-                    self.message = "Không lưu được yêu cầu dừng. Kiểm tra quyền ghi và dung lượng trống."
+                    self.message = tr("Could not save the stop request. Check write permissions and free disk space.")
                     if let reply = self.finishQuit {
                         self.finishQuit = nil
                         reply(false)
@@ -1615,7 +1772,7 @@ final class Controller: ObservableObject {
             return
         }
         guard let python = pythonURL() else {
-            message = "Thiếu môi trường Python của dự án. Cài lại theo hướng dẫn cài đặt rồi mở ứng dụng."
+            message = tr("Python environment missing. Follow the installation guide and reopen the app.")
             endRun()
             return
         }
@@ -1637,8 +1794,8 @@ final class Controller: ObservableObject {
         configurationNotice = ""
         terminal = nil
         message = job.isEpub
-            ? "Đang đọc cấu trúc chương EPUB và kiểm tra tiến độ đã lưu…"
-            : "Đang đọc mục lục PDF và kiểm tra tiến độ các chương…"
+            ? tr("Reading EPUB chapters and checking saved progress…")
+            : tr("Reading the PDF outline and checking saved progress…")
         let stop = state.appendingPathComponent("pause-" + UUID().uuidString)
         stopFile = stop
         let process = Process()
@@ -1658,12 +1815,7 @@ final class Controller: ObservableObject {
             "--stop", stop.path,
             "--route", (settings.route ?? .cloud).rawValue,
         ]
-        if let langIn = job.langIn, !langIn.isEmpty {
-            cliArgs += ["--lang-in", langIn]
-        }
-        if let langOut = job.langOut, !langOut.isEmpty {
-            cliArgs += ["--lang-out", langOut]
-        }
+        cliArgs += ["--lang-in", job.langIn ?? "en", "--lang-out", job.langOut ?? "vi"]
         if !job.isEpub, let pagesSpec = job.pageRangeSpec, !pagesSpec.isEmpty, job.kind != .preview {
             cliArgs += ["--pages", pagesSpec]
         }
@@ -1694,6 +1846,9 @@ final class Controller: ObservableObject {
                             receive: @escaping @MainActor (WorkerEvent) -> Void,
                             ended: @escaping @MainActor (Int32) -> Void) {
         let pipe = Pipe()
+        var environment = ProcessInfo.processInfo.environment
+        environment["DICH_UI_LANGUAGE"] = settings.interfaceLanguage.rawValue
+        process.environment = environment
         process.currentDirectoryURL = root
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -1808,19 +1963,19 @@ final class Controller: ObservableObject {
                     var detail = ""
                     if let sDone = jobs[index].segmentDone, let sTot = jobs[index].segmentTotal, sTot > 0 {
                         let pct = (jobs[index].progressFraction ?? (Double(sDone) / Double(sTot))) * 100.0
-                        detail = String(format: " — %d/%d đoạn (%.1f%%)", sDone, sTot, pct)
+                        detail = " — " + tr("Segments · {0}/{1} ({2}%)", sDone, sTot, oneDecimal(pct))
                     } else if let frac = jobs[index].progressFraction {
                         detail = String(format: " — %.1f%%", frac * 100.0)
                     }
                     message = title.isEmpty
-                        ? "Đang dịch EPUB chương \(chIdx)/\(chTot)\(detail)…"
-                        : "Đang dịch EPUB chương \(chIdx)/\(chTot): \(title)\(detail)…"
+                        ? tr("Translating EPUB chapter {0}/{1}{2}…", chIdx, chTot, detail)
+                        : tr("Translating EPUB chapter {0}/{1} · {2}{3}…", chIdx, chTot, title, detail)
                 } else if let end = event.through {
                     let first = jobs[index].done + 1
-                    let pageSpan = first == end ? "trang \(end)" : "trang \(first)–\(end)"
+                    let pageSpan = first == end ? tr("Page {0}", end) : tr("Pages {0}–{1}", first, end)
                     message = title.isEmpty
-                        ? "Đang dịch chương \(chIdx)/\(chTot) (\(pageSpan))…"
-                        : "Đang dịch chương \(chIdx)/\(chTot): \(title) (\(pageSpan))…"
+                        ? tr("Translating chapter {0}/{1} ({2})…", chIdx, chTot, pageSpan)
+                        : tr("Translating chapter {0}/{1} · {2} ({3})…", chIdx, chTot, title, pageSpan)
                 }
             }
         case "checkpoint":
@@ -1829,8 +1984,8 @@ final class Controller: ObservableObject {
                 let chDone = jobs[index].chaptersDone
                 let chTot = jobs[index].chaptersTotal
                 message = isEpub
-                    ? "Đã xong \(chDone)/\(chTot) chương EPUB — bấm Mở file để đọc trước trên Apple Books."
-                    : "Đã xong \(chDone)/\(chTot) chương PDF — có thể bấm Mở đọc ngay chương vừa xong."
+                    ? tr("EPUB chapters completed · {0}/{1}. Open the file to start reading in Apple Books.", chDone, chTot)
+                    : tr("PDF chapters completed · {0}/{1}. Open a completed chapter to start reading.", chDone, chTot)
             }
         case "skip":
             configurationNotice = event.message ?? ""
@@ -1864,8 +2019,8 @@ final class Controller: ObservableObject {
                     deleteJobDirectory(removed)
                 }
                 message = removal.deleteArtifacts
-                    ? "Đã hủy tác vụ đang chạy và xóa thư mục tạm."
-                    : "Đã hủy tác vụ đang chạy (giữ các phần đã xuất)."
+                    ? tr("Canceled the job and deleted temporary files.")
+                    : tr("Canceled the job and kept exported files.")
             }
             saveQueue()
             endRun()
@@ -1887,20 +2042,20 @@ final class Controller: ObservableObject {
             expandedJobs.remove(job)
             saveQueue()
             if !stoppingQueue && jobs.contains(where: pendingInRun) { next(); return }
-            message = hasPending ? "Đã tạm dừng hàng đợi. Bấm Tiếp tục khi sẵn sàng." :
-                (terminal.reused == true ? "Đã có bản dịch đầy đủ tương thích." : "Đã xuất bản dịch.")
+            message = hasPending ? tr("Queue paused. Select Resume when ready.") :
+                (terminal.reused == true ? tr("A matching complete translation is available.") : tr("Translation exported."))
             endRun()
             return
         } else if terminal?.event == "cancelled" {
             transition(.cancelled)
-            message = "Đã hủy tác vụ và giữ các chương đã lưu. Có thể chọn Tiếp tục từ checkpoint hoặc gỡ tài liệu khỏi hàng đợi."
+            message = tr("Job canceled. Resume from a saved chapter or remove the document from the queue.")
         } else if terminal?.event == "paused" {
             if phase.isWorking { transition(.pausing) }
             transition(phase == .cancelling ? .cancelled : .paused)
-            message = "Đã tạm dừng và lưu tiến độ từng chương vào progress.json. Bấm Tiếp tục khi sẵn sàng."
+            message = tr("Paused and saved chapter progress. Select Resume when ready.")
         } else {
             transition(.failed)
-            let detail = terminal?.message ?? "Trình dịch đã dừng (mã \(status)). Bấm Tiếp tục để khôi phục checkpoint."
+            let detail = terminal?.message ?? tr("Translation stopped with code {0}. Select Resume to restore progress.", status)
             if let index = jobs.firstIndex(where: { $0.id == job }) { jobs[index].lastError = detail }
             message = configurationNotice.isEmpty ? detail : detail + " " + configurationNotice + "."
         }
@@ -1957,7 +2112,7 @@ final class Controller: ObservableObject {
                     }
                     try Self.writePrivate(content, to: target)
                 } catch {
-                    DispatchQueue.main.async { self.message = "Không xuất được log: \(error.localizedDescription)" }
+                    DispatchQueue.main.async { self.message = tr("Could not export the log. {0}", error.localizedDescription) }
                 }
             }
         }
@@ -1978,12 +2133,36 @@ struct MainView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Dịch tài liệu").font(.largeTitle.bold())
+                Text("PDF Translate").font(.largeTitle.bold())
                 Spacer()
+                Button {
+                    controller.show(.languages)
+                } label: {
+                    let pair = [controller.settings.defaultSource, controller.settings.defaultTarget]
+                    Label(pair.map { $0.rawValue.uppercased() }.joined(separator: " → "),
+                          systemImage: "character.book.closed")
+                }
+                .disabled(controller.running)
+                .help(tr("Document languages"))
+                .accessibilityIdentifier("document-languages")
+                Menu {
+                    Picker(tr("Interface language"), selection: Binding(
+                        get: { controller.settings.interfaceLanguage }, set: controller.setInterfaceLanguage
+                    )) {
+                        ForEach(AppLanguage.targets) { Text($0.nativeName).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(controller.settings.interfaceLanguage.nativeName, systemImage: "globe")
+                }
+                .fixedSize()
+                .help(tr("Interface language"))
+                .disabled(controller.running || controller.managementBusy)
+                .accessibilityIdentifier("interface-language")
                 Button {
                     controller.show(controller.settings.route == .ollama ? .local : .api)
                 } label: {
-                    Label("Cài đặt", systemImage: "gearshape")
+                    Label(tr("Settings"), systemImage: "gearshape")
                 }
                 .disabled(controller.running)
                 .accessibilityIdentifier("open-settings")
@@ -1993,8 +2172,8 @@ struct MainView: View {
                 HStack(spacing: 13) {
                     Image(systemName: "doc.badge.plus").font(.title2)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Thả PDF hoặc EPUB vào đây").font(.headline)
-                        Text("Hoặc bấm để chọn tệp")
+                        Text(tr("Drop a PDF or EPUB here")).font(.headline)
+                        Text(tr("Or click to choose files"))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -2019,7 +2198,7 @@ struct MainView: View {
                 Button {
                     controller.openResults()
                 } label: {
-                    Label("Thư mục xuất", systemImage: "folder")
+                    Label(tr("Output folder"), systemImage: "folder")
                 }
             }
             if controller.showsOllamaStatus {
@@ -2027,7 +2206,7 @@ struct MainView: View {
             }
 
             HStack(spacing: 12) {
-                Picker("Dịch PDF", selection: Binding(get: { controller.settings.pdfEngine ?? .fast },
+                Picker(tr("PDF engine"), selection: Binding(get: { controller.settings.pdfEngine ?? .fast },
                                                       set: controller.setPDFEngine)) {
                     ForEach(PDFEngine.allCases) { Text($0.shortLabel).tag($0) }
                 }
@@ -2055,12 +2234,12 @@ struct MainView: View {
 
             if !controller.jobs.isEmpty {
                 HStack {
-                    Text("Tài liệu (\(controller.jobs.count))")
+                    Text(tr("Documents ({0})", controller.jobs.count))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
                     if controller.hasCompleted {
-                        Button("Dọn mục đã xong") {
+                        Button(tr("Clear completed")) {
                             controller.clearCompleted()
                         }
                         .buttonStyle(.plain)
@@ -2074,7 +2253,15 @@ struct MainView: View {
             if controller.jobs.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "books.vertical").font(.title2)
-                    Text("Chưa có tài liệu PDF hoặc EPUB trong hàng đợi")
+                    Text(tr("No documents in the queue"))
+                    Button {
+                        controller.show(.setup)
+                    } label: {
+                        Label(tr("Set up an API"), systemImage: "questionmark.circle")
+                    }
+                    .buttonStyle(.link)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("api-setup")
                 }
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2099,7 +2286,7 @@ struct MainView: View {
             if controller.running || controller.requestMetrics != nil {
                 liveProgress
             }
-            DisclosureGroup("Nhật ký dịch", isExpanded: $panelOptions.showingLogs) {
+            DisclosureGroup(tr("Translation log"), isExpanded: $panelOptions.showingLogs) {
                 logPanel
             }
             HStack(spacing: 16) {
@@ -2107,26 +2294,26 @@ struct MainView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("run-status")
                 if controller.running {
-                    Button("Tạm dừng", action: controller.pause)
+                    Button(tr("Pause"), action: controller.pause)
                         .disabled(controller.stopping)
                         .accessibilityIdentifier("pause-task")
-                    Button("Hủy tác vụ", role: .destructive) {
+                    Button(tr("Cancel job"), role: .destructive) {
                         panelOptions.confirmCancelJob = controller.jobs.first { $0.id == controller.current }
                     }
                     .disabled(controller.phase == .cancelling)
                 } else if controller.hasStarted {
-                    Button("Tiếp tục") { controller.start() }
+                    Button(tr("Resume")) { controller.start() }
                         .buttonStyle(.borderedProminent)
                     if let pausedJob = controller.jobs.first(where: { $0.result == nil && $0.phase != .cancelled }) {
-                        Button("Hủy tác vụ", role: .destructive) {
+                        Button(tr("Cancel job"), role: .destructive) {
                             panelOptions.confirmCancelJob = pausedJob
                         }
                     }
                 } else {
-                    Button("Thử trước") { controller.start(.preview) }
+                    Button(tr("Preview")) { controller.start(.preview) }
                         .disabled(!controller.hasPending)
-                        .help("Dịch thử 5 trang đầu (PDF) hoặc chương đầu tiên (EPUB)")
-                    Button("Dịch") { controller.start(.full) }
+                        .help(tr("Translate the first five PDF pages or the first EPUB chapter"))
+                    Button(tr("Translate")) { controller.start(.full) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!controller.hasFullAvailable)
                 }
@@ -2134,29 +2321,30 @@ struct MainView: View {
             .frame(minHeight: 38)
         }
         .padding(22)
-        .frame(minWidth: 790, minHeight: 540)
+        .frame(minWidth: 820, minHeight: 560)
+        .environment(\.locale, Locale(identifier: controller.settings.interfaceLanguage.identifier))
         .onDrop(of: [.fileURL], isTargeted: $controller.dropTarget, perform: drop)
         .sheet(isPresented: $controller.showSettings) { SettingsView(controller: controller) }
         .sheet(item: $controller.configuringJob) { job in
             JobOptionsSheet(controller: controller, job: job, isNew: controller.configuringIsNew)
         }
         .confirmationDialog(
-            "Hủy tác vụ \(panelOptions.confirmCancelJob?.displayTitle ?? "")?",
+            tr("Cancel the job for {0}?", panelOptions.confirmCancelJob?.displayTitle ?? ""),
             isPresented: Binding(
                 get: { panelOptions.confirmCancelJob != nil },
                 set: { if !$0 { panelOptions.confirmCancelJob = nil } }
             ),
             presenting: panelOptions.confirmCancelJob
         ) { targetJob in
-            Button("Hủy & Giữ các phần đã xuất") {
+            Button(tr("Cancel and keep exported files")) {
                 controller.cancelAndRemoveJob(targetJob.id, deleteArtifacts: false)
             }
-            Button("Hủy & Xóa luôn thư mục tạm", role: .destructive) {
+            Button(tr("Cancel and delete temporary files"), role: .destructive) {
                 controller.cancelAndRemoveJob(targetJob.id, deleteArtifacts: true)
             }
-            Button("Quay lại", role: .cancel) {}
+            Button(tr("Go back"), role: .cancel) {}
         } message: { _ in
-            Text("Chọn giữ lại các chương/trang đã xuất xong hoặc xóa luôn thư mục tạm và gỡ khỏi hàng đợi.")
+            Text(tr("Choose whether to keep completed work or remove the job and its temporary files."))
         }
     }
 
@@ -2169,7 +2357,7 @@ struct MainView: View {
             ? controller.phase.label : stage?.message ?? controller.phase.label
         let waiting = controller.running && !controller.stopping && controller.phase != .retrying
             && (metrics?.active ?? 0) > 0
-        let status = waiting ? stageLabel + " · Đang chờ API" : stageLabel
+        let status = waiting ? stageLabel + " · " + tr("Waiting for the API") : stageLabel
         let finished = job?.chapters.filter { $0.status == "done" && ($0.durationSeconds ?? 0) > 0 } ?? []
         let finishedPages = finished.reduce(0) { $0 + $1.pages }
         let spent = finished.reduce(0.0) { $0 + ($1.durationSeconds ?? 0) }
@@ -2184,31 +2372,31 @@ struct MainView: View {
                 }
                 if controller.running && !controller.stopping && finished.count >= 2 && remaining > 0 {
                     let eta = Duration.seconds(spent * Double(remaining) / Double(finishedPages))
-                    Text("Còn khoảng \(eta.formatted(.time(pattern: .hourMinuteSecond)))")
+                    Text(tr("About {0} remaining", eta.formatted(.time(pattern: .hourMinuteSecond))))
                 }
             }
             if controller.running, !controller.stopping, let count = stage?.stage_current,
                let total = stage?.stage_total, total > 0 {
                 ProgressView(value: Double(count), total: Double(total)) {
-                    Text("\(count)/\(total) \(stage?.stage == "translating" ? "đoạn trong chương" : "mục trong giai đoạn")")
+                    Text("\(count)/\(total)")
                 }
             }
             if let metrics {
                 let elapsed = metrics.elapsed_seconds ?? 0
                 let requests = metrics.request_ok ?? 0
                 HStack {
-                    Text("Request: \(requests) thành công · \(metrics.request_failed ?? 0) lỗi · \(metrics.active ?? 0) đang xử lý")
+                    Text(tr("Requests · {0} successful · {1} failed · {2} active", requests, metrics.request_failed ?? 0, metrics.active ?? 0))
                     Spacer()
                     if elapsed >= 5 && requests > 0 {
-                        Text(String(format: "%.1f request/phút", Double(requests) / elapsed * 60))
+                        Text(tr("{0} requests per minute", oneDecimal(Double(requests) / elapsed * 60)))
                     }
                 }
                 HStack {
                     if let input = metrics.input_tokens {
-                        Text("Token: \(input) vào · \(metrics.output_tokens.map(String.init) ?? "—") ra · \(metrics.cached_tokens.map(String.init) ?? "—") cache")
+                        Text(tr("Tokens · {0} in · {1} out · {2} cached", input, metrics.output_tokens.map(String.init) ?? "—", metrics.cached_tokens.map(String.init) ?? "—"))
                     }
                     if let job, let done = job.segmentDone, let total = job.segmentTotal {
-                        Text("EPUB: \(done)/\(total) đoạn")
+                        Text(tr("EPUB segments · {0}/{1}", done, total))
                     }
                     Spacer()
                     if let stamp = [stage?.timestamp, metrics.timestamp].compactMap({ $0 }).max() {
@@ -2228,14 +2416,14 @@ struct MainView: View {
         }
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Toggle("Lọc cảnh báo và lỗi", isOn: $panelOptions.errorsOnly)
+                Toggle(tr("Warnings and errors only"), isOn: $panelOptions.errorsOnly)
                 Spacer()
-                Button("Sao chép") {
+                Button(tr("Copy")) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(lines.map(\.logLine).joined(separator: "\n"), forType: .string)
                 }
                 .disabled(lines.isEmpty)
-                Button("Xuất nhật ký", action: controller.exportLog)
+                Button(tr("Export log"), action: controller.exportLog)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
@@ -2257,13 +2445,13 @@ struct MainView: View {
         return HStack(spacing: 3) {
             routeButton(
                 route: .cloud,
-                title: "Đám mây",
+                title: tr("Cloud"),
                 icon: "cloud.fill",
                 isSelected: activeRoute == .cloud
             )
             routeButton(
                 route: .ollama,
-                title: "Ollama trên Mac",
+                title: tr("Ollama on this Mac"),
                 icon: "desktopcomputer",
                 isSelected: activeRoute == .ollama
             )
@@ -2308,14 +2496,14 @@ struct MainView: View {
                 .foregroundStyle(.primary)
             Spacer()
             if !controller.localConnected {
-                Button("Bật Ollama") { controller.startOrOpenOllama() }
+                Button(tr("Start Ollama")) { controller.startOrOpenOllama() }
                     .controlSize(.small)
                     .disabled(controller.running || controller.managementBusy)
             } else {
-                Button("Giải phóng RAM") { controller.unloadOllamaRAM() }
+                Button(tr("Free memory")) { controller.unloadOllamaRAM() }
                     .controlSize(.small)
                     .disabled(controller.running || controller.managementBusy)
-                    .help("Chạy lệnh ollama stop \(controller.selectedOllamaModel.rawValue) để giải phóng RAM")
+                    .help(tr("Unload {0} from Ollama to free memory", controller.selectedOllamaModel.rawValue))
             }
             Button {
                 controller.manage("ollama-status")
@@ -2324,7 +2512,7 @@ struct MainView: View {
             }
             .controlSize(.small)
             .disabled(controller.running || controller.managementBusy)
-            .help("Kiểm tra lại trạng thái Ollama")
+            .help(tr("Refresh Ollama status"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -2341,7 +2529,7 @@ struct MainView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.orange)
         } else if isDone {
-            let text = isPreview ? "Bản thử · Đã xuất" : "Hoàn tất"
+            let text = isPreview ? tr("Preview exported") : tr("Completed")
             Text(text)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.green)
@@ -2400,16 +2588,16 @@ struct MainView: View {
             if isDone, let pages = job.reviewPages, !pages.isEmpty {
                 let retained = job.retainedPages ?? []
                 let summary = retained.isEmpty
-                    ? "Cần đối chiếu trang gốc \(pages.map(String.init).joined(separator: ", "))."
-                    : "Giữ một phần hoặc toàn bộ bản gốc ở trang \(retained.map(String.init).joined(separator: ", "))."
+                    ? tr("Check the original pages {0}.", pages.map(String.init).joined(separator: ", "))
+                    : tr("Some or all of the original content was retained on pages {0}.", retained.map(String.init).joined(separator: ", "))
                 Text(summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                    .help("Các trang cần đối chiếu trong PDF gốc gồm \(pages.map(String.init).joined(separator: ", ")).")
+                    .help(tr("Compare these pages with the original PDF · {0}.", pages.map(String.init).joined(separator: ", ")))
             }
             if isDone, let count = job.unresolvedSegments, count > 0 {
-                Text("Có \(count) đoạn được giữ nguyên sau khi thử lại. Xem mục segments trong báo cáo để biết lý do.")
+                Text(tr("Segments kept in the original language after retries · {0}. See the report for details.", count))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2417,7 +2605,7 @@ struct MainView: View {
             HStack(spacing: 8) {
                 if isDone {
                     if job.isEpub {
-                        Button("Mở kết quả") {
+                        Button(tr("Open results")) {
                             if let primary = job.primaryFile, FileManager.default.fileExists(atPath: primary) {
                                 controller.openDocumentFile(primary)
                             } else {
@@ -2426,25 +2614,25 @@ struct MainView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     } else {
-                        Button("Mở kết quả") { controller.openPDF(for: job) }
+                        Button(tr("Open results")) { controller.openPDF(for: job) }
                             .buttonStyle(.borderedProminent)
                         if job.mode == .both {
-                            Button("Mở song ngữ") { controller.openPDF(for: job, dual: true) }
+                            Button(tr("Open bilingual file")) { controller.openPDF(for: job, dual: true) }
                         }
                     }
                 } else if !isRunning {
                     let canResume = isPausedOrPartial || job.phase == .failed || job.phase == .cancelled
-                    Button(canResume ? "Tiếp tục" : "Bắt đầu") { controller.startJob(job.id) }
+                    Button(canResume ? tr("Resume") : tr("Start")) { controller.startJob(job.id) }
                         .buttonStyle(.borderedProminent)
                         .disabled(controller.running)
                 }
 
                 if job.isEpub, !isDone, let primary = job.primaryFile,
                    FileManager.default.fileExists(atPath: primary) {
-                    Button("Mở bản đang dịch") { controller.openDocumentFile(primary) }
+                    Button(tr("Open work in progress")) { controller.openDocumentFile(primary) }
                 }
                 if !isRunning && (!job.isEpub || !isDone) {
-                    Button("Cấu hình") { controller.openOptions(for: job) }
+                    Button(tr("Options")) { controller.openOptions(for: job) }
                         .disabled(controller.running)
                 }
                 if let dir = folderTarget, FileManager.default.fileExists(atPath: dir) {
@@ -2454,8 +2642,8 @@ struct MainView: View {
                         } label: {
                             Image(systemName: "doc.text.magnifyingglass")
                         }
-                        .help("Hiện báo cáo kiểm tra PDF trong Finder")
-                        .accessibilityLabel("Hiện báo cáo kiểm tra PDF")
+                        .help(tr("Show the PDF review report in Finder"))
+                        .accessibilityLabel(tr("Show the PDF review report"))
                     }
                     Button {
                         controller.openResults(dir)
@@ -2464,7 +2652,7 @@ struct MainView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Mở thư mục sách và các chương lẻ")
+                    .help(tr("Open the book and chapter folder"))
                 }
                 if job.id != controller.current {
                     Button { controller.remove(job.id) } label: {
@@ -2474,13 +2662,13 @@ struct MainView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.leading, 2)
-                    .help("Bỏ khỏi danh sách").accessibilityLabel("Bỏ khỏi hàng đợi")
+                    .help(tr("Remove from list")).accessibilityLabel(tr("Remove from queue"))
                 }
             }
             .controlSize(.small)
             .contextMenu {
                 if isPausedOrPartial {
-                    Button("Hủy tác vụ", role: .destructive) { panelOptions.confirmCancelJob = job }
+                    Button(tr("Cancel job"), role: .destructive) { panelOptions.confirmCancelJob = job }
                         .disabled(controller.running)
                 }
             }
@@ -2499,21 +2687,21 @@ struct MainView: View {
                 if isDone {
                     if job.chaptersTotal > 0 {
                         return job.kind == .preview
-                            ? (job.isEpub ? "1 chương đầu" : "\(job.total) trang đầu")
-                            : "\(job.chaptersTotal) chương"
+                            ? (job.isEpub ? tr("First chapter") : tr("First {0} pages", job.total))
+                            : tr("Chapters · {0}", job.chaptersTotal)
                     }
-                    return job.total > 0 ? "\(job.total) trang" : ""
+                    return job.total > 0 ? tr("Pages · {0}", job.total) : ""
                 }
                 if job.isEpub, let sDone = job.segmentDone, let sTot = job.segmentTotal, sTot > 0 {
                     let pct = (job.progressFraction ?? (Double(sDone) / Double(sTot))) * 100.0
-                    return String(format: "%d/%d đoạn (%.1f%%)", sDone, sTot, pct)
+                    return tr("Segments · {0}/{1} ({2}%)", sDone, sTot, oneDecimal(pct))
                 }
                 if job.chaptersTotal > 0 {
                     return !job.isEpub && job.total > 0
-                        ? "\(job.done)/\(job.total) trang"
-                        : "\(job.chaptersDone)/\(job.chaptersTotal) chương"
+                        ? tr("Pages · {0}/{1}", job.done, job.total)
+                        : tr("Chapters · {0}/{1}", job.chaptersDone, job.chaptersTotal)
                 }
-                return "Chờ dịch"
+                return tr("Waiting to translate")
             }()
             let modeLabel = job.isEpub
                 ? (job.mode?.epubLabel ?? (controller.settings.epubMode ?? .dual).outputMode.epubLabel)
@@ -2543,7 +2731,7 @@ struct MainView: View {
                     }
                     .padding(.top, 4)
                 } label: {
-                    Text("Chi tiết chương (\(job.chaptersDone)/\(job.chaptersTotal))")
+                    Text(tr("Chapter details ({0}/{1})", job.chaptersDone, job.chaptersTotal))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
@@ -2560,7 +2748,7 @@ struct MainView: View {
                 .font(.callout)
                 .lineLimit(1)
             if !job.isEpub {
-                Text("tr. \(chapter.startPage)–\(chapter.endPage)")
+                Text(tr("Pages {0}–{1}", chapter.startPage, chapter.endPage))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -2578,24 +2766,24 @@ struct MainView: View {
                 Text(reason).font(.caption2).foregroundStyle(.red).lineLimit(2).help(reason)
             }
             if chapter.status == "pending" || chapter.status == "running" {
-                Button(chapter.status == "running" ? "Hủy phần này" : "Bỏ qua") {
+                Button(chapter.status == "running" ? tr("Cancel this part") : tr("Skip")) {
                     controller.skipChapter(jobId: job.id, chapter: chapter)
                 }
                 .controlSize(.mini)
-                .help("Bỏ qua phần này và chuyển sang phần tiếp theo")
+                .help(tr("Skip this part and continue"))
             } else if chapter.status == "skipped" || chapter.status == "failed" {
-                Button("Dịch lại phần này") {
+                Button(tr("Translate this part again")) {
                     controller.retryChapter(jobId: job.id, chapter: chapter)
                 }
                 .disabled(controller.running)
                 .controlSize(.mini)
             }
             if chapter.status == "done", !job.isEpub {
-                Button("Đọc chương") { controller.openPDF(for: job, chapter: chapter) }
+                Button(tr("Read chapter")) { controller.openPDF(for: job, chapter: chapter) }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
             } else if chapter.status == "done", let file = chapter.file, FileManager.default.fileExists(atPath: file) {
-                Button("Đọc chương") {
+                Button(tr("Read chapter")) {
                     controller.openDocumentFile(file)
                 }
                 .buttonStyle(.bordered)
@@ -2651,8 +2839,8 @@ struct MainView: View {
 
 @MainActor
 private final class JobOptionsDraft: ObservableObject {
-    @Published var langIn: SourceLanguage = .en
-    @Published var langOut: TargetLanguage = .vi
+    @Published var langIn: AppLanguage = .auto
+    @Published var langOut: AppLanguage = .en
     @Published var outputMode: OutputMode = .mono
     @Published var pdfEngine: PDFEngine = .fast
     @Published var scopeAll = true
@@ -2672,6 +2860,38 @@ private extension View {
         } else {
             onChange(of: value, perform: action)
         }
+    }
+}
+
+struct LanguagePairPicker: View {
+    @Binding var source: AppLanguage
+    @Binding var target: AppLanguage
+    var defaults = false
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            languageField(defaults ? tr("Default source") : tr("Source language"), $source, AppLanguage.allCases)
+            Button {
+                (source, target) = (target, source)
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+            }
+            .accessibilityLabel(tr("Swap languages"))
+            .help(tr("Swap languages"))
+            .disabled(source == .auto || source == target)
+            languageField(defaults ? tr("Default target") : tr("Target language"), $target, AppLanguage.targets)
+        }
+    }
+
+    private func languageField(_ title: String, _ item: Binding<AppLanguage>, _ choices: [AppLanguage]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Picker(title, selection: item) {
+                ForEach(choices) { Text($0.label).tag($0) }
+            }
+            .labelsHidden()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -2706,13 +2926,13 @@ struct JobOptionsSheet: View {
                     .padding(.vertical, 3)
                     .background((job.isEpub ? Color.teal : Color.orange).opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Tùy chọn dịch · \(job.displayTitle)")
+                    Text(tr("Translation options · {0}", job.displayTitle))
                         .font(.title3.bold())
                         .lineLimit(1)
                     if controller.inspectingDoc && maxSourcePages == nil {
-                        Text("Đang đọc cấu trúc tài liệu…").font(.caption).foregroundStyle(.secondary)
+                        Text(tr("Reading the document structure…")).font(.caption).foregroundStyle(.secondary)
                     } else if let maxP = maxSourcePages {
-                        Text(job.isEpub ? "Tổng: \(maxP) chương" : "Tổng: \(maxP) trang")
+                        Text(job.isEpub ? tr("Total chapters · {0}", maxP) : tr("Total pages · {0}", maxP))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -2721,26 +2941,15 @@ struct JobOptionsSheet: View {
 
             Divider()
 
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Ngôn ngữ nguồn").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Picker("Ngôn ngữ nguồn", selection: $draft.langIn) {
-                        ForEach(SourceLanguage.allCases) { Text($0.label).tag($0) }
-                    }
-                    .labelsHidden()
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Ngôn ngữ đích").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Picker("Ngôn ngữ đích", selection: $draft.langOut) {
-                        ForEach(TargetLanguage.allCases) { Text($0.label).tag($0) }
-                    }
-                    .labelsHidden()
-                }
+            LanguagePairPicker(source: $draft.langIn, target: $draft.langOut)
+            if !job.isEpub && (draft.langOut == .hi || draft.langOut == .th) {
+                Text(tr("Language support depends on the chosen model. For Hindi and Thai PDFs, use Deep and check the preview."))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Chế độ xuất").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Picker("Chế độ xuất", selection: $draft.outputMode) {
+                Text(tr("Output mode")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker(tr("Output mode"), selection: $draft.outputMode) {
                     ForEach(OutputMode.allCases) { Text($0.printOptionLabel).tag($0) }
                 }
                 .pickerStyle(.radioGroup)
@@ -2750,7 +2959,7 @@ struct JobOptionsSheet: View {
             Divider()
 
             if !job.isEpub {
-                Picker("Chế độ dịch PDF", selection: $draft.pdfEngine) {
+                Picker(tr("PDF translation mode"), selection: $draft.pdfEngine) {
                     ForEach(PDFEngine.allCases) { Text($0.label).tag($0) }
                 }
                 .disabled(!job.canChangePDFEngine)
@@ -2770,14 +2979,14 @@ struct JobOptionsSheet: View {
 
             HStack {
                 Spacer()
-                Button("Hủy") {
+                Button(tr("Cancel")) {
                     controller.dismissOptions(cancelNew: isNew)
                 }
                 .keyboardShortcut(.cancelAction)
-                Button(isNew ? "Thêm vào hàng đợi" : "Lưu tùy chọn") {
+                Button(isNew ? tr("Add to queue") : tr("Save options")) {
                     submit(startImmediately: false)
                 }
-                Button("Bắt đầu dịch") {
+                Button(tr("Start translation")) {
                     submit(startImmediately: true)
                 }
                 .buttonStyle(.borderedProminent)
@@ -2786,7 +2995,7 @@ struct JobOptionsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 580)
+        .frame(width: 630)
         .onAppear(perform: loadInitialValues)
         .onValueChange(of: controller.inspectedDoc) { info in
             guard let info, info.path == job.path else { return }
@@ -2803,10 +3012,10 @@ struct JobOptionsSheet: View {
 
     private var pdfScopeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Phạm vi trang (PDF)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Picker("Phạm vi trang", selection: $draft.scopeAll) {
-                Text(maxSourcePages.map { "Tất cả các trang (1–\($0))" } ?? "Tất cả các trang").tag(true)
-                Text("Chọn trang cụ thể").tag(false)
+            Text(tr("PDF page range")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Picker(tr("Page range"), selection: $draft.scopeAll) {
+                Text(maxSourcePages.map { tr("All pages (1–{0})", $0) } ?? tr("All pages")).tag(true)
+                Text(tr("Select pages")).tag(false)
             }
             .pickerStyle(.radioGroup)
             .labelsHidden()
@@ -2814,7 +3023,7 @@ struct JobOptionsSheet: View {
             if !draft.scopeAll {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Text("Từ trang")
+                        Text(tr("From page"))
                         TextField("1", text: Binding(
                             get: { draft.fromPageText },
                             set: { newVal in
@@ -2823,7 +3032,7 @@ struct JobOptionsSheet: View {
                             }
                         ))
                         .frame(width: 72)
-                        Text("đến trang")
+                        Text(tr("To page"))
                         TextField(maxSourcePages.map(String.init) ?? "5", text: Binding(
                             get: { draft.toPageText },
                             set: { newVal in
@@ -2835,8 +3044,8 @@ struct JobOptionsSheet: View {
                         Spacer()
                     }
                     HStack(spacing: 8) {
-                        Text("Hoặc dải trang")
-                        TextField("Ví dụ: 1-50, 120-150", text: $draft.pageRangeText)
+                        Text(tr("Or enter a range"))
+                        TextField(tr("Example · 1-50, 120-150"), text: $draft.pageRangeText)
                             .onValueChange(of: draft.pageRangeText) { _ in draft.validationError = "" }
                     }
                 }
@@ -2848,10 +3057,10 @@ struct JobOptionsSheet: View {
 
     private var epubScopeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Phạm vi chương (EPUB)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Picker("Phạm vi chương", selection: $draft.scopeAll) {
-                Text(chapterChoices.isEmpty ? "Tất cả các chương" : "Tất cả \(chapterChoices.count) chương").tag(true)
-                Text("Chọn từng chương / dải chương").tag(false)
+            Text(tr("EPUB chapter range")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Picker(tr("Chapter range"), selection: $draft.scopeAll) {
+                Text(chapterChoices.isEmpty ? tr("All chapters") : tr("All {0} chapters", chapterChoices.count)).tag(true)
+                Text(tr("Select chapters")).tag(false)
             }
             .pickerStyle(.radioGroup)
             .labelsHidden()
@@ -2859,8 +3068,8 @@ struct JobOptionsSheet: View {
             if !draft.scopeAll {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text("Dải chương:")
-                        TextField("Ví dụ: 1-3, 5", text: Binding(
+                        Text(tr("Chapter range"))
+                        TextField(tr("Example · 1-3, 5"), text: Binding(
                             get: { draft.chapterRangeText },
                             set: { newVal in
                                 draft.chapterRangeText = newVal
@@ -2872,13 +3081,13 @@ struct JobOptionsSheet: View {
                             }
                         ))
                         .textFieldStyle(.roundedBorder)
-                        Button("Chọn hết") {
+                        Button(tr("Select all")) {
                             draft.selectedChapterIDs = Set(chapterChoices.map(\.index))
                             draft.chapterRangeText = Controller.formatChapterIndices(draft.selectedChapterIDs)
                             draft.validationError = ""
                         }
                         .controlSize(.small)
-                        Button("Bỏ chọn") {
+                        Button(tr("Clear selection")) {
                             draft.selectedChapterIDs.removeAll()
                             draft.chapterRangeText = ""
                         }
@@ -2914,8 +3123,8 @@ struct JobOptionsSheet: View {
     }
 
     private func loadInitialValues() {
-        draft.langIn = SourceLanguage(rawValue: job.langIn ?? "en") ?? .en
-        draft.langOut = TargetLanguage(rawValue: job.langOut ?? "vi") ?? .vi
+        draft.langIn = AppLanguage(rawValue: job.langIn ?? "en") ?? .en
+        draft.langOut = AppLanguage(rawValue: job.langOut ?? "vi") ?? .vi
         draft.outputMode = job.mode ?? (job.isEpub ? (controller.settings.epubMode ?? .dual).outputMode : controller.settings.mode)
         draft.pdfEngine = job.pdfEngine
         if !job.isEpub {
@@ -2959,6 +3168,10 @@ struct JobOptionsSheet: View {
 
     private func submit(startImmediately: Bool) {
         draft.validationError = ""
+        guard draft.langIn != draft.langOut, draft.langOut != .auto else {
+            draft.validationError = tr("Choose different source and target languages.")
+            return
+        }
         var finalPageRange: String? = nil
         var finalChapters: [Int]? = nil
         if !draft.scopeAll {
@@ -2975,13 +3188,13 @@ struct JobOptionsSheet: View {
             } else {
                 if !draft.chapterRangeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chapterChoices.isEmpty {
                     guard let parsed = Controller.parseChapterRange(draft.chapterRangeText, maxChapter: chapterChoices.count), !parsed.isEmpty else {
-                        draft.validationError = "Dải chương vượt quá phạm vi 1–\(chapterChoices.count) hoặc chưa chọn chương nào."
+                        draft.validationError = tr("Select chapters within the range 1–{0}.", chapterChoices.count)
                         return
                     }
                     draft.selectedChapterIDs = parsed
                 }
                 if draft.selectedChapterIDs.isEmpty {
-                    draft.validationError = "Vui lòng chọn ít nhất 1 chương để dịch."
+                    draft.validationError = tr("Select at least one chapter.")
                     return
                 }
                 if chapterChoices.isEmpty || draft.selectedChapterIDs.count < chapterChoices.count {
@@ -3038,50 +3251,24 @@ struct SettingsView: View {
     var body: some View {
         let currentRoute = editor.draft.route ?? .cloud
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Text("Chế độ sử dụng:")
-                    .font(.subheadline.weight(.semibold))
-                HStack(spacing: 3) {
-                    settingsModeButton(
-                        title: "API Đám mây",
-                        icon: "cloud.fill",
-                        selected: currentRoute == .cloud
-                    ) {
-                        editor.draft.route = .cloud
-                        controller.settingsTab = .api
-                        editor.failure = ""
-                    }
-                    settingsModeButton(
-                        title: "Dịch trên Mac (Ollama)",
-                        icon: "desktopcomputer",
-                        selected: currentRoute == .ollama
-                    ) {
-                        editor.draft.route = .ollama
-                        controller.settingsTab = .local
-                        editor.failure = ""
-                        controller.manage("ollama-status", silent: true)
-                    }
-                }
-                .padding(3)
-                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-                Spacer()
+            HStack(spacing: 4) {
+                settingsTabButton(.api, tr("Cloud API"), "cloud.fill")
+                settingsTabButton(.local, tr("Ollama on this Mac"), "desktopcomputer")
+                settingsTabButton(.languages, tr("Language"), "globe")
+                settingsTabButton(.setup, tr("Set up an API"), "questionmark.circle")
             }
-
-            TabView(selection: Binding(
-                get: { controller.settingsTab },
-                set: { newTab in
-                    controller.settingsTab = newTab
-                    editor.failure = ""
-                    if !controller.managementBusy {
-                        controller.managementMessage = ""
-                        if newTab == .local { controller.manage("ollama-status", silent: true) }
-                    }
+            .padding(4)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+            Group {
+                switch controller.settingsTab {
+                case .api: ScrollView { apiSettings }
+                case .local: ScrollView { localSettings }
+                case .languages: languageSettings
+                case .setup: setupGuide
                 }
-            )) {
-                apiSettings.tabItem { Text("API Đám mây") }.tag(SettingsTab.api)
-                localSettings.tabItem { Text("Dịch trên Mac (Ollama)") }.tag(SettingsTab.local)
             }
-            .frame(minHeight: 450)
+            .frame(maxWidth: .infinity, minHeight: 415, maxHeight: 510, alignment: .topLeading)
+            .background(Color.secondary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
             if let fraction = controller.managementFraction {
                 ProgressView(value: fraction)
             }
@@ -3096,27 +3283,30 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
+                Label(controller.currentRouteSummary, systemImage: currentRoute == .cloud ? "cloud" : "desktopcomputer")
+                    .lineLimit(1).truncationMode(.tail).foregroundStyle(.secondary).font(.caption)
+                    .help(tr("Translation provider") + " · " + controller.currentRouteSummary)
                 Spacer()
-                Button("Hủy") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(tr("Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
                 if controller.settingsTab == .api && currentRoute != .cloud {
-                    Button("Lưu & Chuyển sang API") {
+                    Button(tr("Save and use the API")) {
                         editor.draft.route = .cloud
                         commitSave()
                     }
                 } else if controller.settingsTab == .local && currentRoute != .ollama {
-                    Button("Lưu & Chuyển sang Ollama") {
+                    Button(tr("Save and use Ollama")) {
                         editor.draft.route = .ollama
                         commitSave()
                     }
                 }
-                Button("Lưu cài đặt") {
+                Button(tr("Save settings")) {
                     commitSave()
                 }.keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)
-        .frame(width: 760)
+        .frame(width: 820)
         .onAppear {
             editor.draft = controller.settings
             if editor.draft.route == nil { editor.draft.route = .cloud }
@@ -3130,102 +3320,159 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private func settingsModeButton(title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon).font(.caption.weight(.semibold))
-                Text(title).font(.callout.weight(selected ? .semibold : .regular))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .foregroundStyle(selected ? Color.white : Color.primary)
-            .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
+    private func selectTab(_ tab: SettingsTab) {
+        controller.settingsTab = tab
+        editor.failure = ""
+        if !controller.managementBusy {
+            controller.managementMessage = ""
+            if tab == .local { controller.manage("ollama-status", silent: true) }
         }
-        .buttonStyle(.plain)
     }
 
-    private func hasStoredOrDraftKey(for id: String) -> Bool {
+    private func settingsTabButton(_ tab: SettingsTab, _ title: String, _ icon: String) -> some View {
+        let selected = controller.settingsTab == tab
+        return Button {
+            selectTab(tab)
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.callout.weight(selected ? .semibold : .regular))
+                .lineLimit(2).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func hasStoredOrDraftKey(for provider: Provider) -> Bool {
+        let id = provider.id
         let typed = editor.keys[id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty { return true }
         if editor.deletedKeys.contains(id) { return false }
-        return controller.keyExists(id)
-    }
-
-    private func isValidProviderURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let comps = URLComponents(string: trimmed),
-              let scheme = comps.scheme?.lowercased(),
-              let host = comps.host?.lowercased(), !host.isEmpty else {
-            return false
-        }
-        if comps.user != nil || comps.password != nil || comps.query != nil || comps.fragment != nil {
-            return false
-        }
-        if scheme == "https" { return true }
-        if scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
-            return true
-        }
-        return false
+        return controller.keyExists(id, for: provider.url.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private func commitSave() {
         editor.failure = ""
+        guard editor.draft.validLanguages else {
+            controller.settingsTab = .languages
+            editor.failure = tr("Choose different source and target languages.")
+            return
+        }
         for idx in editor.draft.providers.indices {
             editor.draft.providers[idx].url = editor.draft.providers[idx].url.trimmingCharacters(in: .whitespacesAndNewlines)
             editor.draft.providers[idx].model = editor.draft.providers[idx].model.trimmingCharacters(in: .whitespacesAndNewlines)
             let p = editor.draft.providers[idx]
-            guard p.enabled && !p.isFreePreset else { continue }
-            if !isValidProviderURL(p.url) {
+            let newKey = !editor.keys[p.id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard (p.enabled || newKey) && !p.isFreePreset else { continue }
+            if !Provider.validURL(p.url) {
                 editor.selected = p.id
                 controller.settingsTab = .api
-                editor.failure = "Nguồn '\(p.name)' đang bật nhưng URL API chưa hợp lệ (cần https://... hoặc http://127.0.0.1... và không chứa ?query)."
+                editor.failure = tr("Enter a valid API URL for {0}. Use HTTPS or a local address without query parameters.", p.name)
                 return
             }
+            guard p.enabled else { continue }
             if p.model.isEmpty {
                 editor.selected = p.id
                 controller.settingsTab = .api
-                editor.failure = "Nguồn '\(p.name)' đang bật nhưng chưa nhập tên Model."
+                editor.failure = tr("Enter a model name for {0}.", p.name)
                 return
             }
-            if !hasStoredOrDraftKey(for: p.id) {
+            if !hasStoredOrDraftKey(for: p) {
                 editor.selected = p.id
                 controller.settingsTab = .api
-                editor.failure = "Nguồn '\(p.name)' đang bật nhưng chưa nhập Khóa API."
+                editor.failure = controller.keyExists(p.id) && !editor.deletedKeys.contains(p.id)
+                    ? tr("The URL changed. Save a key for the new URL.")
+                    : tr("Enter an API key for {0}.", p.name)
                 return
             }
             if p.cost == .unconfirmed {
                 editor.selected = p.id
                 controller.settingsTab = .api
-                editor.failure = "Nguồn '\(p.name)' đang bật: vui lòng chọn mục Chi phí (Free Tier hoặc Cho phép tính phí)."
+                editor.failure = tr("Confirm the pricing for {0} before enabling it.", p.name)
                 return
             }
         }
         do {
+            try controller.saveSettings(editor.draft, keys: editor.keys)
             for deletedId in editor.deletedKeys {
                 let typed = editor.keys[deletedId, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
                 if typed.isEmpty {
-                    controller.removeKey(deletedId)
+                    try controller.removeKey(deletedId)
                 }
             }
-            try controller.saveSettings(editor.draft, keys: editor.keys)
             if !controller.running {
-                controller.message = "Đã lưu cài đặt nguồn dịch · Chế độ hiện tại: \(controller.currentRouteSummary)."
+                controller.message = tr("Saved provider settings. Now using {0}.", controller.currentRouteSummary)
             }
             if (controller.settings.route ?? .cloud) == .ollama && !controller.running {
                 controller.manage("ollama-status", silent: true)
             }
             dismiss()
         } catch {
-            editor.failure = "Không lưu được cài đặt hoặc khóa: \(error.localizedDescription)"
+            editor.failure = tr("Could not save settings or the key. {0}", error.localizedDescription)
         }
+    }
+
+    private var languageSettings: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Picker(tr("Interface language"), selection: $editor.draft.interfaceLanguage) {
+                ForEach(AppLanguage.targets) { Text($0.nativeName).tag($0) }
+            }
+            .frame(maxWidth: 420)
+            Divider()
+            Text(tr("Document languages")).font(.headline)
+            LanguagePairPicker(source: $editor.draft.defaultSource, target: $editor.draft.defaultTarget, defaults: true)
+            Text(tr("New documents use these defaults. Change either language in the document options."))
+            Text(tr("Language support depends on the chosen model. For Hindi and Thai PDFs, use Deep and check the preview."))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(20)
+    }
+
+    private var setupGuide: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(tr("Set up an API")).font(.title2.bold())
+                Label(tr("Choose a provider or add an endpoint. Copy the base URL and model ID from your provider."),
+                      systemImage: "1.circle.fill")
+                Label(tr("Enter your API key, confirm pricing and enable the provider. Keep your key private."),
+                      systemImage: "2.circle.fill")
+                Label(tr("Applies to PDF and EPUB. SiliconFlow Free requires no key. For a paid provider, authorize charges and turn off the free filter."),
+                      systemImage: "3.circle.fill")
+                Label(tr("Save settings and try a short preview. Cloud providers receive document content and may charge for requests."),
+                      systemImage: "4.circle.fill")
+                HStack(spacing: 10) {
+                    Button(tr("Cloud API")) { selectTab(.api) }.buttonStyle(.borderedProminent)
+                    Button(tr("Add endpoint")) { addEndpoint() }
+                }
+                Label(tr("{0} · Run the English to Vietnamese check in Cloud API settings.", "SiliconFlow Free"),
+                      systemImage: "checkmark.shield")
+                    .font(.callout).foregroundStyle(.secondary)
+                Divider()
+                Text(tr("For local translation, select Ollama and download a model."))
+                Button(tr("Ollama on this Mac")) { selectTab(.local) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+
+    private func addEndpoint() {
+        var item = Provider.custom
+        item.id = "custom-" + UUID().uuidString.lowercased()
+        editor.draft.providers.append(item)
+        editor.selected = item.id
+        selectTab(.api)
     }
 
     var apiSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("Chỉ dùng nguồn miễn phí", isOn: $editor.draft.freeOnly)
-            Text("Áp dụng chung cho cả PDF và EPUB. Mặc định dùng SiliconFlow Free (pool_max_workers = 4, miễn phí không cần khóa). Nguồn trả phí chỉ đủ điều kiện khi bạn chọn Cho phép tính phí và tắt bộ lọc miễn phí.")
+            Toggle(tr("Use free providers only"), isOn: $editor.draft.freeOnly)
+            Text(tr("Applies to PDF and EPUB. SiliconFlow Free requires no key. For a paid provider, authorize charges and turn off the free filter."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             HStack(alignment: .top, spacing: 16) {
@@ -3235,54 +3482,48 @@ struct SettingsView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: provider.enabled ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(provider.enabled ? Color.accentColor : .secondary)
-                                Text(provider.name).lineLimit(1)
+                                Text(provider.displayName).lineLimit(1).help(provider.displayName)
                                 Spacer(minLength: 2)
-                                if !provider.isFreePreset && hasStoredOrDraftKey(for: provider.id) {
+                                if !provider.isFreePreset && hasStoredOrDraftKey(for: provider) {
                                     Image(systemName: "key.fill")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
-                                        .help("Đã có khóa API")
+                                        .help(tr("API key saved"))
                                 }
                             }.tag(provider.id)
                         }
                     }.listStyle(.inset).frame(minHeight: 210)
                     HStack {
                         Button { move(-1) } label: { Image(systemName: "arrow.up") }
-                            .help("Tăng ưu tiên").accessibilityLabel("Tăng ưu tiên")
+                            .help(tr("Move up")).accessibilityLabel(tr("Move up"))
                         Button { move(1) } label: { Image(systemName: "arrow.down") }
-                            .help("Giảm ưu tiên").accessibilityLabel("Giảm ưu tiên")
+                            .help(tr("Move down")).accessibilityLabel(tr("Move down"))
                         Spacer()
-                        Button("Thêm endpoint") {
-                            var item = Provider.custom
-                            item.id = "custom-" + UUID().uuidString.lowercased()
-                            item.cost = .paid
-                            editor.draft.providers.append(item)
-                            editor.selected = item.id
-                        }
+                        Button(tr("Add endpoint")) { addEndpoint() }
                     }
                 }.frame(width: 245)
                 if let index = editor.draft.providers.firstIndex(where: { $0.id == editor.selected }) {
                     fields($editor.draft.providers[index])
                 }
             }
-            DisclosureGroup("Nâng cao", isExpanded: $editor.advanced) {
+            DisclosureGroup(tr("Advanced"), isExpanded: $editor.advanced) {
                 VStack(alignment: .leading) {
-                    Stepper("Cụm trang khi PDF không có mục lục   \(editor.draft.batchPages) / 50",
+                    Stepper(tr("Pages per batch without a PDF outline · {0} / 50", editor.draft.batchPages),
                             value: $editor.draft.batchPages, in: 1...50)
-                    Stepper("Worker API đám mây mở rộng   \(editor.draft.workers)",
+                    Stepper(tr("Cloud API workers · {0}", editor.draft.workers),
                             value: $editor.draft.workers, in: 1...4)
-                    Stepper("Số lần chuyển API dự phòng mỗi sách   \(editor.draft.maxSwitches)",
+                    Stepper(tr("Provider switches per book · {0}", editor.draft.maxSwitches),
                             value: $editor.draft.maxSwitches, in: 0...10)
-                    Toggle("Cho phép chuyển sang nguồn dự phòng trả phí", isOn: Binding(
+                    Toggle(tr("Allow fallback to paid providers"), isOn: Binding(
                         get: { editor.draft.allowPaidFallback ?? false },
                         set: { editor.draft.allowPaidFallback = $0 }
                     ))
                     .disabled(editor.draft.freeOnly)
-                    Toggle("Chế độ treo máy (tự thử lại khi API gián đoạn)", isOn: Binding(
+                    Toggle(tr("Retry temporary failures automatically"), isOn: Binding(
                         get: { editor.draft.unattendedMode ?? false },
                         set: { editor.draft.unattendedMode = $0 }
                     ))
-                    Text("Khi hết API dự phòng, tự nghỉ 30–180 giây (tối đa 60 phút) và giữ Mac không ngủ nếu lỗi mạng/rate limit tạm thời. Dừng ngay nếu sai khóa hoặc hết số dư.")
+                    Text(tr("Retry network and rate limit errors every 30–180 seconds for up to one hour. Keep this Mac awake during retries. Stop on invalid keys or depleted credit."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3298,53 +3539,53 @@ struct SettingsView: View {
             set: { editor.draft.ollamaWorkers = min(2, max(1, $0)) }
         )
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Dịch trên Mac (Ollama)").font(.title2.bold())
-            Text("Endpoint: http://127.0.0.1:11434/v1 · 100% offline cho cả PDF & EPUB · Kèm glossary.csv")
+            Text(tr("Ollama on this Mac")).font(.title2.bold())
+            Text(tr("Local translation uses Ollama on this Mac. Model downloads require internet access."))
                 .foregroundStyle(.secondary)
-            Label(controller.ollamaInstalled ? "Đã cài đặt Ollama" : "Chưa cài đặt Ollama",
+            Label(controller.ollamaInstalled ? tr("Ollama installed") : tr("Ollama not installed"),
                   systemImage: controller.ollamaInstalled ? "checkmark.circle.fill" : "circle")
             Label(controller.ollamaStatusSummary,
                   systemImage: controller.localConnected ? "bolt.horizontal.circle.fill" : "pause.circle")
             HStack {
                 if !controller.localConnected {
-                    Button(controller.ollamaInstalled ? "Bật dịch vụ Ollama" : "Tải Ollama",
+                    Button(controller.ollamaInstalled ? tr("Start Ollama") : tr("Get Ollama"),
                            action: controller.startOrOpenOllama)
                         .disabled(controller.managementBusy)
                 }
-                Button("Làm mới trạng thái") { controller.manage("ollama-status") }
+                Button(tr("Refresh status")) { controller.manage("ollama-status") }
                     .disabled(controller.managementBusy)
-                Button("Giải phóng RAM ngay (ollama stop)") {
+                Button(tr("Free memory now")) {
                     let model = (editor.draft.ollamaModel ?? .medium).rawValue
                     controller.manage("ollama-stop", value: model)
                 }
                 .disabled(!controller.localConnected || controller.managementBusy)
             }
             Divider()
-            Picker("Model chuyên dịch", selection: Binding(get: { editor.draft.ollamaModel ?? .medium },
+            Picker(tr("Translation model"), selection: Binding(get: { editor.draft.ollamaModel ?? .medium },
                                                            set: { editor.draft.ollamaModel = $0 })) {
                 ForEach(LocalModel.allowed) { model in
-                    Text(model.label + (controller.localModels.contains(model.rawValue) ? " · Đã tải" : " · Chưa tải"))
+                    Text(model.label + (controller.localModels.contains(model.rawValue) ? " · " + tr("Downloaded") : " · " + tr("Not downloaded")))
                         .tag(model)
                 }
             }
-            Stepper("Số luồng đồng thời (pool_max_workers): \(workersBinding.wrappedValue) (tối ưu MacBook Air 16 GB: khuyến nghị 1, tối đa 2)",
+            Stepper(tr("Parallel requests · {0} (1 recommended, 2 maximum)", workersBinding.wrappedValue),
                     value: workersBinding, in: 1...2)
             let model = editor.draft.ollamaModel ?? .medium
             let downloaded = controller.localModels.contains(model.rawValue)
-            Text(controller.localVerified.contains(model.rawValue) ? "Trạng thái: Đã kiểm chứng luồng dịch offline Anh → Việt" :
-                 (downloaded ? "Đã tải model. Bấm Kiểm tra PDF offline để xác nhận." : "Chưa tải model này."))
+            Text(controller.localVerified.contains(model.rawValue) ? tr("Local English to Vietnamese translation verified") :
+                 (downloaded ? tr("Model downloaded. Run the offline PDF check.") : tr("Model not downloaded yet.")))
                 .foregroundStyle(.secondary)
             HStack {
-                Button("Tải model · \(model.size)") { controller.manage("ollama-pull", value: model.rawValue) }
+                Button(tr("Download model · {0}", model.size)) { controller.manage("ollama-pull", value: model.rawValue) }
                     .disabled(!controller.localConnected || downloaded || controller.managementBusy)
-                Button("Kiểm tra PDF offline") { controller.manage("ollama-check", value: model.rawValue) }
+                Button(tr("Test offline PDF")) { controller.manage("ollama-check", value: model.rawValue) }
                     .disabled(!controller.localConnected || !downloaded || controller.managementBusy)
-                Button("Chuẩn bị tài nguyên PDF") { controller.manage("prepare-assets") }
+                Button(tr("Prepare PDF resources")) { controller.manage("prepare-assets") }
                     .disabled(controller.managementBusy)
             }
-            Text("Ollama tự giải phóng model theo thời gian giữ model của dịch vụ. Dùng nút Giải phóng RAM khi bạn muốn dỡ model đang chọn.")
+            Text(tr("Ollama unloads idle models automatically. Select Free memory to unload the current model now."))
                 .foregroundStyle(.secondary)
-            Toggle("Chọn Dịch trên Mac (Ollama) làm chế độ hiện tại", isOn: Binding(
+            Toggle(tr("Use Ollama on this Mac"), isOn: Binding(
                 get: { editor.draft.route == .ollama },
                 set: { editor.draft.route = $0 ? .ollama : .cloud }
             ))
@@ -3359,8 +3600,9 @@ struct SettingsView: View {
         let preset = provider.wrappedValue.isFreePreset
         let verified = controller.sourceChecks.contains(id)
         let hasSavedKey = controller.keyExists(id) && !editor.deletedKeys.contains(id)
+        let changedURL = hasSavedKey && !controller.keyExists(id, for: provider.wrappedValue.url.trimmingCharacters(in: .whitespacesAndNewlines))
         return VStack(alignment: .leading, spacing: 9) {
-            Toggle("Bật nhà cung cấp", isOn: Binding(
+            Toggle(tr("Enable provider"), isOn: Binding(
                 get: { provider.wrappedValue.enabled },
                 set: { isOn in
                     provider.wrappedValue.enabled = isOn
@@ -3370,17 +3612,32 @@ struct SettingsView: View {
             .disabled(preset && !verified && !provider.wrappedValue.enabled)
             if preset {
                 Text(provider.wrappedValue.name).font(.headline)
-                Text("Engine tích hợp · pool_max_workers = 4 · miễn phí không cần khóa")
+                Text(tr("Built-in provider · 4 workers · No key required"))
                     .foregroundStyle(.secondary)
-                Text(verified ? "Đã kiểm chứng Anh → Việt" : "Chưa kiểm chứng")
+                Text(verified ? tr("English to Vietnamese verified") : tr("Not verified"))
                     .foregroundStyle(.secondary).accessibilityIdentifier("preset-status")
-                Button("Kiểm tra") { controller.manage("check-preset", value: id) }
+                Button(tr("Test")) { controller.manage("check-preset", value: id) }
                     .disabled(controller.managementBusy)
             } else {
-                TextField("Tên hiển thị", text: provider.name)
-                TextField("URL API (ví dụ: https://api.deepseek.com/v1)", text: provider.url)
-                TextField("Model", text: provider.model)
-                SecureField("Khóa API mới", text: Binding(
+                TextField(tr("Display name"), text: provider.name)
+                TextField(tr("API base URL"), text: Binding(
+                    get: { provider.wrappedValue.url },
+                    set: { url in
+                        if url != provider.wrappedValue.url {
+                            editor.keys[id] = ""
+                            provider.wrappedValue.cost = .unconfirmed
+                        }
+                        provider.wrappedValue.url = url
+                    }
+                ))
+                TextField(tr("Model"), text: Binding(
+                    get: { provider.wrappedValue.model },
+                    set: { model in
+                        if model != provider.wrappedValue.model { provider.wrappedValue.cost = .unconfirmed }
+                        provider.wrappedValue.model = model
+                    }
+                ))
+                SecureField(tr("New API key"), text: Binding(
                     get: { editor.keys[id, default: ""] },
                     set: { newKey in
                         editor.keys[id] = newKey
@@ -3393,14 +3650,17 @@ struct SettingsView: View {
                     }
                 ))
                 HStack {
-                    Text(hasSavedKey
-                         ? "Đã lưu khóa riêng trong keys/\(id). Để trống ô trên nếu muốn giữ khóa hiện tại."
-                         : "Nhập khóa API để kích hoạt nguồn mở rộng này (tự lưu riêng vào keys/\(id) quyền 0600).")
+                    Text(changedURL && editor.keys[id, default: ""].isEmpty
+                         ? tr("The URL changed. Save a key for the new URL.")
+                         : hasSavedKey && !changedURL
+                         ? tr("Key saved separately in keys/{0}. Leave this field blank to keep it.", id)
+                         : tr("Enter a key to enable this provider. It is saved separately in keys/{0} with owner-only permissions.", id))
                         .font(.caption)
-                        .foregroundStyle(hasSavedKey ? .green : .secondary)
+                        .foregroundStyle(changedURL ? Color.orange : hasSavedKey ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if hasSavedKey {
-                        Button("Xóa khóa đã lưu") {
+                        Button(tr("Delete saved key")) {
                             editor.deletedKeys.insert(id)
                             editor.keys[id] = ""
                             provider.wrappedValue.enabled = false
@@ -3408,7 +3668,7 @@ struct SettingsView: View {
                         .controlSize(.mini)
                     }
                 }
-                Picker("Chi phí", selection: Binding(
+                Picker(tr("Pricing"), selection: Binding(
                     get: { provider.wrappedValue.cost },
                     set: { newCost in
                         provider.wrappedValue.cost = newCost
@@ -3457,10 +3717,10 @@ struct DichTaiLieu: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
-        Window("Dịch tài liệu", id: "main") {
+        Window("PDF Translate", id: "main") {
             MainView(controller: delegate.controller)
         }
-        .defaultSize(width: 860, height: 610)
+        .defaultSize(width: 920, height: 660)
     }
 }
 #endif

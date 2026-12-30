@@ -410,10 +410,11 @@ class EpubIntegrationTest(unittest.TestCase):
                 "French" in m["content"] and "English" in m["content"]
                 for msgs in captured_messages for m in msgs
             ))
-            book_dir = root / "output" / "Systems_AI_Guide"
-            self.assertTrue((book_dir / "Systems_AI_Guide-vi.epub").is_file())
+            book_dir = root / "output" / "Systems_AI_Guide [fr-en]"
+            self.assertTrue((book_dir / "Systems_AI_Guide-en.epub").is_file())
+            self.assertFalse(list(book_dir.glob("*-vi.epub")))
             self.assertEqual(list((book_dir / "chapters").glob("01_*")), [])
-            ch2_files = list((book_dir / "chapters").glob("02_*chap2*-vi.epub"))
+            ch2_files = list((book_dir / "chapters").glob("02_*chap2*-en.epub"))
             self.assertEqual(len(ch2_files), 1)
             prog = json.loads((book_dir / "progress.json").read_text(encoding="utf-8"))
             self.assertEqual([(c["index"], c["status"]) for c in prog["chapters"]], [(2, "done")])

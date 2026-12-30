@@ -53,7 +53,7 @@ class SourceIntegration(unittest.TestCase):
             configure(root, port, [])
             full = self.execute(root, source, "both")[-1]
             self.assertEqual(full["event"], "error")
-            self.assertIn("Chưa có nguồn", full["message"])
+            self.assertIn("No eligible provider", full["message"])
 
     @unittest.skipUnless(sys.platform == "darwin", "PDF through Ollama uses the macOS sandbox")
     def test_ollama_adapter_process_and_actual_pdf(self):
@@ -83,8 +83,8 @@ class SourceIntegration(unittest.TestCase):
 
             replies["primary"] = respond
             events = self.execute(root, source, "mono")
-            self.assertTrue(any("Thử lại sau" in e.get("message", "") for e in events))
-            self.assertIn("hết hạn mức", events[-1]["message"])
+            self.assertTrue(any("Retrying in" in e.get("message", "") for e in events))
+            self.assertIn("quota or credit exhausted", events[-1]["message"])
             self.assertEqual({name for name, _ in requests}, {"primary"})
 
     def test_bilibili_removed_and_unverified_presets_skipped_and_local_isolated(self):

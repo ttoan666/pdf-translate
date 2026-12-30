@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backend local của Dịch PDF.app. Chạy trong môi trường uv của pdf2zh_next."""
+"""Translate PDF and EPUB files with a cloud provider or Ollama."""
 
 import argparse
 from contextlib import suppress
@@ -33,6 +33,7 @@ import httpx
 import pymupdf
 import tomlkit
 
+from languages import LANGUAGES, language_pair, target_code, tr
 from engine_runtime import ApiFailure, STOPPED, WORKER_EVENT
 
 ROOT = Path(__file__).resolve().parent
@@ -51,43 +52,51 @@ RETRY_DELAYS = (4, 12, 36)
 FAILBACK_INTERVAL = 600
 MODES = {"mono": {"mono"}, "dual": {"dual"}, "both": {"mono", "dual"}}
 FAILURES = {
-    "access": "Nguồn từ chối truy cập (HTTP 403/412). Kiểm tra quyền hoặc thử nguồn khác.",
-    "content": "Phản hồi không giữ đúng cấu trúc, thuật ngữ hoặc placeholder. Thử nguồn hay model khác.",
-    "offline": "Không chạy được luồng PDF chỉ trên máy. Mở Dịch trên Mac để kiểm tra model và chuẩn bị tài nguyên PDF.",
-    "auth": "Khóa API bị từ chối. Mở Cài đặt → API Đám mây, kiểm tra và lưu lại khóa rồi bấm Tiếp tục.",
-    "context": "Đoạn văn vượt giới hạn ngữ cảnh. Chọn model có ngữ cảnh lớn hơn rồi bấm Tiếp tục.",
-    "quota": "API đã hết hạn mức hoặc số dư. Thêm API đủ điều kiện hoặc đợi hạn mức đặt lại rồi bấm Tiếp tục.",
-    "temporary": "API vẫn bận hoặc mất kết nối. Kiểm tra mạng hoặc chọn API khác rồi bấm Tiếp tục.",
-    "request": "API từ chối yêu cầu. Kiểm tra URL, model và quyền truy cập trong Cài đặt → API Đám mây.",
-    "local": "CLI chưa tạo đủ PDF hợp lệ. Mở một PDF có lớp văn bản, hoặc kiểm tra bộ cài 2.10.2 và thử lại.",
+    "access": tr("Access denied (HTTP 403/412). Check permissions or try another provider."),
+    "content": tr("The reply changed the structure, terms or placeholders. Try another provider or model."),
+    "offline": tr("Local PDF translation failed. Check the model and prepare PDF resources in Ollama settings."),
+    "auth": tr("API key rejected. Update the key in Cloud API settings and resume."),
+    "context": tr("Text exceeds the context limit. Choose a model with a larger context and resume."),
+    "quota": tr("API quota or credit exhausted. Choose another provider or wait for a reset, then resume."),
+    "temporary": tr("The API is busy or offline. Check your connection or choose another provider and resume."),
+    "request": tr("Request rejected. Check the URL, model and permissions in Cloud API settings."),
+    "local": tr("PDF output is incomplete. Check the installation and use a PDF with selectable text."),
 }
 CAUSES = {
-    "timeout": "hết thời gian chờ",
-    "network": "mất kết nối hoặc lỗi TLS/DNS",
-    "upstream": "gateway không nhận được phản hồi hợp lệ từ máy chủ upstream",
-    "upstream_timeout": "gateway hết thời gian chờ upstream",
-    "unavailable": "dịch vụ tạm thời không khả dụng",
-    "rate_limit": "vượt giới hạn tốc độ",
-    "authentication": "khóa API bị từ chối",
-    "permissions": "thiếu quyền truy cập",
-    "endpoint_or_model": "không tìm thấy endpoint hoặc model",
-    "invalid_request": "yêu cầu không hợp lệ",
-    "context_limit": "vượt giới hạn ngữ cảnh",
-    "empty_completion": "API trả phản hồi rỗng",
-    "invalid_vision_page": "Vision trả trang rỗng hoặc không giữ đủ ảnh",
+    "timeout": tr("Request timed out"),
+    "network": tr("Connection, TLS or DNS error"),
+    "upstream": tr("Invalid response from the upstream server"),
+    "upstream_timeout": tr("Upstream server timed out"),
+    "unavailable": tr("Service temporarily unavailable"),
+    "rate_limit": tr("Rate limit exceeded"),
+    "authentication": tr("API key rejected"),
+    "permissions": tr("Access denied"),
+    "endpoint_or_model": tr("Endpoint or model not found"),
+    "invalid_request": tr("Invalid request"),
+    "context_limit": tr("Context limit exceeded"),
+    "empty_completion": tr("Empty API response"),
+    "invalid_vision_page": tr("Vision returned an empty page or missing images"),
 }
 STAGE_LABELS = {
-    "preparing": "Chuẩn bị",
-    "analyzing_layout": "Phân tích bố cục",
-    "extracting_glossary": "Trích xuất thuật ngữ",
-    "translating": "Dịch văn bản",
-    "rendering": "Dàn trang và xuất tệp",
+    "preparing": tr("Preparing"),
+    "analyzing_layout": tr("Analyzing the layout"),
+    "extracting_glossary": tr("Extracting terms"),
+    "translating": tr("Translating text"),
+    "rendering": tr("Creating output files"),
 }
 telemetry = None
 
 
 class TranslationIssue(Exception):
     pass
+
+
+def document_languages(translation, source, target):
+    try:
+        return language_pair(source or translation.get("lang_in", "en"),
+                             target or translation.get("lang_out", "vi"))
+    except ValueError:
+        raise TranslationIssue(tr("Choose different source and target languages.")) from None
 
 
 @dataclass(frozen=True)
@@ -110,8 +119,8 @@ def emit(event, **fields):
     if telemetry and event in ("done", "paused", "cancelled", "error"):
         telemetry.publish_stats(force=True)
         telemetry.log("ERROR" if event == "error" else "INFO",
-                      fields.get("message") or {"done": "Đã dịch xong", "paused": "Đã tạm dừng",
-                                                "cancelled": "Đã hủy phiên dịch"}[event])
+                      fields.get("message") or {"done": tr("Translation complete"), "paused": tr("Paused"),
+                                                "cancelled": tr("Translation canceled")}[event])
     print(json.dumps({"event": event, **fields}, ensure_ascii=False), flush=True)
 
 
@@ -147,7 +156,7 @@ class TaskTelemetry:
             self.log("INFO", event["message"])
         elif kind == "request_start":
             self.stats["active"] = event["active"]
-            self.log("DEBUG", "Bắt đầu request", display=False, prompt_chars=event["prompt_chars"])
+            self.log("DEBUG", tr("Sending request"), display=False, prompt_chars=event["prompt_chars"])
             self.publish_stats()
         elif kind == "request_end":
             self.stats["active"] = event["active"]
@@ -157,7 +166,7 @@ class TaskTelemetry:
                 if event.get(token) is not None:
                     self.stats[token] = self.stats.get(token, 0) + event[token]
             failure = CAUSES.get(event.get("cause"), event.get("cause"))
-            message = "API phản hồi" if event["ok"] else f"API thất bại · {failure or 'phản hồi không hợp lệ'}"
+            message = tr("API response received") if event["ok"] else tr("API error · {0}", failure or tr("Invalid response"))
             now = time.monotonic()
             display = not event["ok"] or now - self.last_debug >= 1
             if display:
@@ -185,12 +194,12 @@ class TaskTelemetry:
 def pdf_stage(label):
     name = (label or "").lower()
     if "term extraction" in name:
-        return "extracting_glossary", "Trích xuất thuật ngữ"
+        return "extracting_glossary", tr("Extracting terms")
     if "translate paragraphs" in name:
-        return "translating", "Dịch đoạn văn"
+        return "translating", tr("Translating paragraphs")
     if any(word in name for word in ("typesetting", "drawing", "font", "save pdf", "write pdf")):
-        return "rendering", "Dàn trang và xuất PDF"
-    return "analyzing_layout", "Phân tích bố cục PDF"
+        return "rendering", tr("Creating the PDF")
+    return "analyzing_layout", tr("Analyzing the PDF layout")
 
 
 def emit_stage(stage):
@@ -260,27 +269,48 @@ def atomic_copy(src, dst):
         stage.replace(dst)
 
 
-def secret(root, entry, legacy):
-    path = root / "keys" / entry["id"]
+def valid_base_url(value):
+    """Use HTTPS for cloud keys and permit plain HTTP only on this machine."""
+    if not isinstance(value, str) or re.search(r"[\s\\?#\x00-\x1f\x7f]", value):
+        return False
     try:
+        url = urlsplit(value)
+        host, port = url.hostname, url.port
+    except ValueError:
+        return False
+    return bool(host and url.username is None and url.password is None
+                and not url.netloc.endswith(":") and port != 0
+                and (url.scheme == "https" or
+                     (url.scheme == "http" and host in ("localhost", "127.0.0.1", "::1"))))
+
+
+def secret(root, entry, legacy):
+    provider_id = entry.get("id")
+    if not isinstance(provider_id, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", provider_id):
+        return "", tr("Could not read the key file")
+    folder = root / "keys"
+    path = folder / provider_id
+    try:
+        if folder.is_symlink():
+            return "", tr("Could not read the key file")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, encoding="utf-8") as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
                     or info.st_uid != os.getuid() or info.st_size > 16384):
-                return "", "tệp khóa cần thuộc tài khoản hiện tại và có quyền 600"
+                return "", tr("The key file must belong to your account and have permissions set to 600")
             stored = json.load(stream)
             if stored["url"] != entry["url"]:
-                return "", "URL đã đổi, hãy lưu khóa cho URL mới"
+                return "", tr("The URL changed. Save a key for the new URL.")
             value = stored["key"].strip()
     except FileNotFoundError:
         legacy_url = legacy.get("openai_compatible_base_url", "")
         use_legacy = entry["id"] == "deepinfra" and entry["url"].rstrip("/") == legacy_url.rstrip("/")
         value = (legacy.get("openai_compatible_api_key") or "").strip() if use_legacy else ""
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
-        return "", "không đọc được tệp khóa"
-    if not value or value.startswith("YOUR_") or value == "ollama":
-        return "", "chưa có khóa"
+        return "", tr("Could not read the key file")
+    if not value or value.startswith("YOUR_") or value == "ollama" or "\r" in value or "\n" in value:
+        return "", tr("No key saved")
     return value, ""
 
 
@@ -346,13 +376,13 @@ def ollama_model_entry(model, models):
 
 def ollama_provider(model, workers=1):
     if model not in OLLAMA_MODELS:
-        raise TranslationIssue("Chọn một model TranslateGemma trong Dịch trên Mac.")
+        raise TranslationIssue(tr("Select a TranslateGemma model in Ollama settings."))
     try:
         entry = ollama_model_entry(model, status_models())
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        raise TranslationIssue("Chưa kết nối được Ollama. Bật Ollama rồi bấm Làm mới trong Dịch trên Mac.") from None
+        raise TranslationIssue(tr("Could not connect to Ollama. Start the service and refresh its status.")) from None
     if entry is None:
-        raise TranslationIssue(f"Model {model} chưa có trên máy. Tải model trong Dịch trên Mac rồi thử lại.")
+        raise TranslationIssue(tr("Download {0} in Ollama settings and try again.", model))
     safe_workers = max(1, min(2, int(workers)))
     return Provider(
         "Ollama · Mac",
@@ -381,18 +411,21 @@ def eligible_providers(root, settings, config):
     providers = settings.get("providers")
     if providers is None:
         providers = [{"id": "siliconflow-free", "name": "SiliconFlow Free", "enabled": True, "qps": 4, "cost": "free"}]
+    seen = set()
     for entry in providers:
-        if not entry.get("enabled"):
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
             continue
-        provider_id = entry.get("id", "")
-        if provider_id == "bilibili-free":
+        provider_id = entry.get("id")
+        if (not isinstance(provider_id, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", provider_id)
+                or provider_id == "bilibili-free" or provider_id in seen):
             continue
-        name = entry["name"]
+        seen.add(provider_id)
+        name = entry.get("name") or provider_id
         if provider_id in FREE_PRESETS:
             provider = preset_provider(provider_id, max(1, min(4, int(entry.get("qps", 4)))))
             expected = {"stamp": preset_stamp(provider), "passed": True}
             if verified.get(provider_id) != expected:
-                emit("skip", message=f"{provider.name} | Chưa kiểm chứng Anh → Việt. Bấm Kiểm tra trong Cài đặt → API Đám mây")
+                emit("skip", message=tr("{0} · Run the English to Vietnamese check in Cloud API settings.", provider.name))
                 continue
             yield provider
             continue
@@ -401,21 +434,15 @@ def eligible_providers(root, settings, config):
         else:
             allowed = entry.get("cost") in {"free", "paid"} and (provider_id != "gemini-pro" or entry["cost"] == "paid")
         if not allowed:
-            emit("skip", message=f"{name} | chưa được xác nhận cho chế độ chi phí hiện tại")
-            continue
-        if not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", provider_id):
+            emit("skip", message=tr("{0} · Pricing not confirmed for this mode", name))
             continue
         try:
-            url = urlsplit(entry["url"])
-            loopback = url.hostname in ("localhost", "127.0.0.1", "::1")
-            valid_url = (url.hostname and not (url.username or url.password or url.query or url.fragment)
-                         and (url.scheme == "https" or (loopback and url.scheme == "http")))
-            qps = int(entry["qps"])
+            qps = int(entry.get("qps", 4))
         except (ValueError, TypeError):
-            valid_url = False
             qps = 0
-        if not valid_url or not entry["model"].strip() or not 1 <= qps <= 100:
-            emit("skip", message=f"{name} | kiểm tra URL, model và QPS trong Cài đặt → API Đám mây")
+        if (not valid_base_url(entry.get("url")) or not isinstance(entry.get("model"), str)
+                or not entry["model"].strip() or not 1 <= qps <= 100):
+            emit("skip", message=tr("{0} · Check the URL, model and rate limit in Cloud API settings", name))
             continue
         key, reason = secret(root, entry, legacy)
         if reason:
@@ -460,7 +487,7 @@ def parse_page_ranges(spec, max_page):
     """Phân tích dải trang kiểu '1-50, 120-150' thành danh sách (start, end) hợp lệ không chồng chéo."""
     raw = str(spec or "").strip()
     if not raw:
-        raise TranslationIssue("Dải trang không được để trống.")
+        raise TranslationIssue(tr("Enter a page range."))
     intervals = []
     for part in raw.split(","):
         token = part.strip()
@@ -468,14 +495,14 @@ def parse_page_ranges(spec, max_page):
             continue
         match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", token)
         if not match:
-            raise TranslationIssue(f"Dải trang không hợp lệ: '{token}'. Dùng dạng 1-50 hoặc 1-50, 120-150.")
+            raise TranslationIssue(tr("Invalid range “{0}”. Try 1-50 or 1-50, 120-150.", token))
         start = int(match.group(1))
         end = int(match.group(2)) if match.group(2) is not None else start
         if start < 1 or end < start or end > max_page:
-            raise TranslationIssue(f"Dải trang '{token}' vượt ngoài phạm vi 1–{max_page} của tài liệu.")
+            raise TranslationIssue(tr("Page range “{0}” is outside pages 1–{1}.", token, max_page))
         intervals.append((start, end))
     if not intervals:
-        raise TranslationIssue("Chưa chọn trang nào hợp lệ để dịch.")
+        raise TranslationIssue(tr("Select at least one valid page."))
     intervals.sort()
     merged = [intervals[0]]
     for start, end in intervals[1:]:
@@ -522,9 +549,9 @@ def build_chapter_plan_for_ranges(doc, ranges, chunk_size=DEFAULT_CHUNK_PAGES, m
                 idx = len(plan) + 1
                 base_title = chap["title"] if chap.get("source_kind") != "chunk" else ""
                 title = (
-                    f"{base_title} (tr. {sub_first}–{sub_last})"
+                    f"{base_title} (" + tr("Pages {0}–{1}", sub_first, sub_last) + ")"
                     if base_title
-                    else f"Phần {idx} (trang {sub_first}–{sub_last})"
+                    else tr("Part {0} (pages {1}–{2})", idx, sub_first, sub_last)
                 )
                 token = sanitize_chapter_token(base_title) if base_title else "Part"
                 plan.append({
@@ -542,7 +569,7 @@ def build_chapter_plan_for_ranges(doc, ranges, chunk_size=DEFAULT_CHUNK_PAGES, m
                 plan.append({
                     "index": idx,
                     "id": f"Part_{idx:02d}_p{sub_first}-{sub_last}",
-                    "title": f"Phần {idx} (trang {sub_first}–{sub_last})",
+                    "title": tr("Part {0} (pages {1}–{2})", idx, sub_first, sub_last),
                     "range": [sub_first, sub_last],
                     "pages": sub_last - sub_first + 1,
                     "source_kind": "range",
@@ -579,7 +606,7 @@ def build_chapter_plan(doc, target_pages, chunk_size=DEFAULT_CHUNK_PAGES, max_ch
             plan.append({
                 "index": part_num,
                 "id": f"Part_{part_num:02d}_p{first}-{last}",
-                "title": f"Phần {part_num} (trang {first}–{last})",
+                "title": tr("Part {0} (pages {1}–{2})", part_num, first, last),
                 "range": [first, last],
                 "pages": last - first + 1,
                 "source_kind": "chunk",
@@ -620,7 +647,7 @@ def build_chapter_plan(doc, target_pages, chunk_size=DEFAULT_CHUNK_PAGES, max_ch
                 plan.append({
                     "index": index,
                     "id": chap_id,
-                    "title": f"{title} · Phần {part_num} (trang {sub_first}–{sub_last})",
+                    "title": tr("{0} · Part {1} (pages {2}–{3})", title, part_num, sub_first, sub_last),
                     "range": [sub_first, sub_last],
                     "pages": sub_last - sub_first + 1,
                     "source_kind": "toc-chunk",
@@ -630,10 +657,10 @@ def build_chapter_plan(doc, target_pages, chunk_size=DEFAULT_CHUNK_PAGES, max_ch
     return plan
 
 
-def output_groups(files):
+def output_groups(files, lang_out="vi"):
     groups = set()
     for name in files:
-        if name.endswith((".mono.pdf", "-vi-full.pdf")):
+        if name.endswith((".mono.pdf", f"-{target_code(lang_out)}-full.pdf")):
             groups.add("mono")
         elif name.endswith((".dual.pdf", "-dual-full.pdf")):
             groups.add("dual")
@@ -645,13 +672,13 @@ def expected_page_count(name, pages, alternating):
     return pages * (2 if alternating and is_dual else 1)
 
 
-def valid_stage_outputs(folder, files, mode, pages, alternating, hashes=None):
+def valid_stage_outputs(folder, files, mode, pages, alternating, hashes=None, *, lang_out="vi"):
     if (not isinstance(files, list) or not files
             or any(not isinstance(name, str) or Path(name).name != name for name in files)
-            or len(files) != len(MODES[mode]) or output_groups(files) != MODES[mode]):
+            or len(files) != len(MODES[mode]) or output_groups(files, lang_out) != MODES[mode]):
         return False
     for name in files:
-        if not name.endswith((".mono.pdf", ".dual.pdf", "-vi-full.pdf", "-dual-full.pdf")):
+        if not name.endswith((".mono.pdf", ".dual.pdf", f"-{target_code(lang_out)}-full.pdf", "-dual-full.pdf")):
             return False
         expected = expected_page_count(name, pages, alternating)
         path = folder / name
@@ -687,10 +714,10 @@ def chapter_export_targets(chapter_id, mode):
     return targets
 
 
-def full_export_targets(slug, mode):
+def full_export_targets(slug, mode, lang_out="vi"):
     targets = []
     if mode in ("mono", "both"):
-        targets.append(("mono", f"{slug}-vi-full.pdf"))
+        targets.append(("mono", f"{slug}-{target_code(lang_out)}-full.pdf"))
     if mode in ("dual", "both"):
         targets.append(("dual", f"{slug}-dual-full.pdf"))
     return targets
@@ -799,11 +826,25 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
         translated_first = config["pdf"].get("dual_translate_first", False)
         try:
             retained = []
+            shaping = {}
+            target = config["translation"].get("lang_out", "vi")
+            if not deep and target in ("hi", "th"):
+                from pdf_shaping import shape_fast_pdf
+
+                shaped = folder / "shaped" / staged.name
+                shaped.parent.mkdir()
+                shaping = shape_fast_pdf(staged, shaped, target, stop)
+                if stop is not None and stop.exists():
+                    return STOPPED
+                if shaped.is_file():
+                    staged = shaped
             if changed:
                 restored = folder / "restored"
                 restored.mkdir()
                 retained = restore_pdf(source, staged, restored, regions, "mono", False, False,
-                                       config["pdf"].get("translate_table_text", True), allow_source_fallback=True)
+                                       config["pdf"].get("translate_table_text", True)
+                                       and config["translation"].get("lang_out", "vi") == "vi",
+                                       allow_source_fallback=True)
                 staged = restored / staged.name
             checked = folder / "checked.pdf"
             report = quality_gate(source, staged, checked, stop=stop, source_retained=retained,
@@ -813,6 +854,14 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
                                   **({"reflow": True} if deep else {}))
             if report is None or (stop is not None and stop.exists()):
                 return STOPPED
+            for index, runs in shaping.items():
+                entry = report[index]
+                if runs:
+                    entry["actions"].append({"action": "shape_script", "runs": runs})
+                else:
+                    entry["after"] = [*entry["after"], {"code": "script_shaping_unverified", "severity": "WARNING"}]
+                    if entry["status"] == "PASS":
+                        entry["status"] = "WARNING"
             if deep:
                 page_qa = read_json(rendered / "deep-qa.json")
                 for entry in report:
@@ -1081,7 +1130,7 @@ class ProviderSession:
             if probe_provider(provider):
                 self.active_index = index
                 self.active = provider
-                message = f"{provider.name} · {provider.model} đã phản hồi. Quay lại nguồn ưu tiên."
+                message = tr("{0} · {1} responded. Returning to the preferred provider.", provider.name, provider.model)
                 emit("notice", message=message)
                 if telemetry:
                     telemetry.log("INFO", message, provider=provider.name, model=provider.model)
@@ -1105,19 +1154,19 @@ class ProviderSession:
                 parse_id = self.deep_options.get("parse_provider", "").strip()
                 if parse_id:
                     if self.route == "ollama":
-                        raise TranslationIssue("Với Ollama, để parse_provider trống và chọn model hỗ trợ ảnh.")
+                        raise TranslationIssue(tr("For Ollama, leave the parser provider blank and choose a model with image support."))
                     entries = [entry for entry in self.settings.get("providers", [])
                                if entry.get("id") == parse_id]
                     vision_sources = eligible_providers(self.root, dict(self.settings, providers=entries), self.config)
                     self.deep_vision = next((provider for provider in vision_sources if provider.url), None)
                     if self.deep_vision is None:
-                        raise TranslationIssue("parse_provider cần ID của nguồn OpenAI-compatible đang bật và đủ điều kiện.")
+                        raise TranslationIssue(tr("Select an enabled OpenAI-compatible provider for page analysis."))
                 if not self.providers:
-                    raise TranslationIssue("PDF deep cần nguồn OpenAI-compatible và model vision để đọc trang.")
+                    raise TranslationIssue(tr("Deep requires an OpenAI-compatible provider and a vision model for page analysis."))
             if self.providers:
                 self.active = self.providers[0]
         if self.active is None:
-            raise TranslationIssue("Chưa có nguồn phù hợp. Mở Cài đặt → API Đám mây để kiểm tra, bật nguồn và xác nhận chi phí nếu cần.")
+            raise TranslationIssue(tr("No eligible provider. Enable a provider and confirm its pricing in Cloud API settings."))
         if stop.exists():
             return None
         self.check_higher_priorities(stop)
@@ -1133,8 +1182,7 @@ class ProviderSession:
                 active_source = (provider.name, provider.model)
                 if active_source != self.announced_source:
                     if self.completed_sources - {active_source}:
-                        emit("notice", message="Giữ nguyên các chương đã lưu cùng nguồn gốc của chúng. "
-                             f"Chương chưa có checkpoint sẽ dùng {provider.name} · {provider.model}.")
+                        emit("notice", message=tr("Saved chapters are unchanged. New chapters will use {0} · {1}.", provider.name, provider.model))
                     self.announced_source = active_source
                 if telemetry:
                     telemetry.context = {"provider": provider.name, "model": provider.model,
@@ -1157,10 +1205,10 @@ class ProviderSession:
                 if delay > 180:
                     break
                 if telemetry:
-                    telemetry.set_stage("retrying", "Đang thử lại API")
+                    telemetry.set_stage("retrying", tr("Retrying the API request"))
                     telemetry.log("WARNING", provider_failure(provider, failure), http_status=failure.status,
                                   retry=attempt + 1, retry_delay=round(delay, 2))
-                emit("notice", message=f"{provider_failure(provider, failure)} Thử lại sau {delay:.1f} giây ({attempt + 1}/{max_attempts}).")
+                emit("notice", message=tr("{0} Retrying in {1} seconds ({2}/{3}).", provider_failure(provider, failure), format(delay, '.1f'), attempt + 1, max_attempts))
                 until = time.monotonic() + delay
                 while time.monotonic() < until:
                     if stop.exists():
@@ -1185,17 +1233,17 @@ class ProviderSession:
                         self.switches = 0
                         self.next_failback_check = None
                         if telemetry:
-                            telemetry.set_stage("retrying", "Chế độ treo máy: đang chờ API ổn định")
+                            telemetry.set_stage("retrying", tr("Waiting for the API to recover"))
                             telemetry.log(
                                 "WARNING",
-                                f"{provider_failure(provider, failure)} Chế độ treo máy: chờ {wait_seconds:.0f}s (vòng {cooldown_round}) rồi thử lại.",
+                                tr("{0} Retrying in {1} seconds (attempt {2}).", provider_failure(provider, failure), format(wait_seconds, '.0f'), cooldown_round),
                                 http_status=failure.status,
                                 cooldown_round=cooldown_round,
                                 retry_delay=round(wait_seconds, 2),
                             )
                         emit(
                             "notice",
-                            message=f"Chế độ treo máy: API đang gián đoạn, chờ {wait_seconds:.0f}s (vòng {cooldown_round}) rồi thử lại từ nguồn ưu tiên…",
+                            message=tr("API unavailable. Retrying the preferred provider in {0} seconds (attempt {1}).", format(wait_seconds, '.0f'), cooldown_round),
                         )
                         until = time.monotonic() + wait_seconds
                         while time.monotonic() < until:
@@ -1210,14 +1258,14 @@ class ProviderSession:
             if self.next_failback_check is None:
                 self.next_failback_check = time.monotonic() + FAILBACK_INTERVAL
             reason = {
-                "quota": "đã hết hạn mức hoặc số dư",
-                "temporary": "vẫn bận hoặc mất kết nối",
-                "auth": "bị từ chối khóa API",
-                "access": "bị từ chối quyền truy cập",
-                "request": "từ chối yêu cầu hoặc model",
-                "content": "trả phản hồi chưa đạt chuẩn",
-            }.get(kind, "không đáp ứng yêu cầu của lượt dịch")
-            emit("notice", message=f"{provider.name} {reason}. Đang chuyển sang {alternative.name}.")
+                "quota": tr("has no quota or credit left"),
+                "temporary": tr("is busy or offline"),
+                "auth": tr("rejected the API key"),
+                "access": tr("denied access"),
+                "request": tr("rejected the request or model"),
+                "content": tr("returned an invalid reply"),
+            }.get(kind, tr("cannot handle this translation"))
+            emit("notice", message=tr("{0} {1}. Switching to {2}.", provider.name, reason, alternative.name))
 
     def run(self, source, output, config, mode, glossaries, progress, stop, *, deep_cache=None):
         def cleanup():
@@ -1353,7 +1401,7 @@ def build_toc_outline(doc, pages, alternating_dual, page_map=None):
     return outline
 
 
-def merge_chapters(doc, stage, slug, chapters, mode, alternating, pages, translated_first=False):
+def merge_chapters(doc, stage, slug, chapters, mode, alternating, pages, translated_first=False, *, lang_out="vi"):
     from pdf_layout_runtime import restore_citation_links
 
     names = chapters[0][1]["files"]
@@ -1363,14 +1411,14 @@ def merge_chapters(doc, stage, slug, chapters, mode, alternating, pages, transla
     for _, receipt in chapters:
         start, end = receipt["range"]
         if start <= prev_end or end < start or receipt["files"] != names:
-            raise TranslationIssue("Các chương có khoảng trang hoặc nhóm PDF không khớp. Kiểm tra cấu hình PDF.")
+            raise TranslationIssue(tr("Chapter ranges or PDF output types do not match. Check the PDF settings."))
         for orig_p in range(start, end + 1):
             page_map[orig_p] = out_cursor
             out_cursor += 1
         prev_end = end
     merged_pages = out_cursor - 1
     if merged_pages < 1:
-        raise TranslationIssue("Không có trang hợp lệ nào để ghép PDF.")
+        raise TranslationIssue(tr("No valid pages to merge."))
     custom_map = None if (merged_pages == pages and prev_end == pages and page_map.get(1) == 1) else page_map
 
     by_kind = {}
@@ -1381,10 +1429,10 @@ def merge_chapters(doc, stage, slug, chapters, mode, alternating, pages, transla
             by_kind["dual"] = name
 
     final_names = []
-    for kind, final_name in full_export_targets(slug, mode):
+    for kind, final_name in full_export_targets(slug, mode, lang_out):
         part_name = by_kind.get(kind)
         if not part_name:
-            raise TranslationIssue("Thiếu tệp chương thành phần khi ghép PDF tổng.")
+            raise TranslationIssue(tr("A chapter file is missing from the PDF merge."))
         is_alt_dual = alternating and kind == "dual"
         outline = build_toc_outline(doc, pages, is_alt_dual, page_map=custom_map)
         with pymupdf.open() as result:
@@ -1399,8 +1447,8 @@ def merge_chapters(doc, stage, slug, chapters, mode, alternating, pages, transla
             result.save(stage / final_name, garbage=3, deflate=True)
         final_names.append(final_name)
 
-    if not valid_stage_outputs(stage, final_names, mode, merged_pages, alternating):
-        raise TranslationIssue("PDF tổng sau khi ghép chưa đủ trang.")
+    if not valid_stage_outputs(stage, final_names, mode, merged_pages, alternating, lang_out=lang_out):
+        raise TranslationIssue(tr("The merged PDF is missing pages."))
     return final_names, merged_pages
 
 
@@ -1425,7 +1473,7 @@ def nil_or_none():
     return None
 
 
-def validate_completed_book(book_dir, slug, metadata, mode, pages, alternating, plan):
+def validate_completed_book(book_dir, slug, metadata, mode, pages, alternating, plan, *, lang_out="vi"):
     completed = read_json(book_dir / MANIFEST)
     mode_record = completed.get("modes", {}).get(mode)
     if not isinstance(mode_record, dict):
@@ -1437,8 +1485,8 @@ def validate_completed_book(book_dir, slug, metadata, mode, pages, alternating, 
         return None
     files = mode_record.get("files", [])
     hashes = mode_record.get("hashes", {})
-    expected_names = [name for _, name in full_export_targets(slug, mode)]
-    if files != expected_names or not valid_stage_outputs(book_dir, files, mode, pages, alternating, hashes):
+    expected_names = [name for _, name in full_export_targets(slug, mode, lang_out)]
+    if files != expected_names or not valid_stage_outputs(book_dir, files, mode, pages, alternating, hashes, lang_out=lang_out):
         return None
     for chap in plan:
         for _, rel_path in chapter_export_targets(chap["id"], mode):
@@ -1468,16 +1516,16 @@ def pdf_edition_dir(output, slug, metadata, mode):
     return directory
 
 
-def epub_export_targets(slug, mode):
+def epub_export_targets(slug, mode, lang_out="vi"):
     targets = []
     if mode in ("dual", "both"):
         targets.append(("dual", f"{slug}-dual.epub"))
     if mode in ("mono", "both"):
-        targets.append(("mono", f"{slug}-vi.epub"))
+        targets.append(("mono", f"{slug}-{target_code(lang_out)}.epub"))
     return targets
 
 
-def validate_completed_epub(book_dir, slug, metadata, mode, chapters_count):
+def validate_completed_epub(book_dir, slug, metadata, mode, chapters_count, *, lang_out="vi"):
     from epub_worker import valid_epub_file
 
     completed = read_json(book_dir / MANIFEST)
@@ -1491,7 +1539,7 @@ def validate_completed_epub(book_dir, slug, metadata, mode, chapters_count):
             or mode_record.get("profile") != metadata["profile"]
             or mode_record.get("chapters_count") != chapters_count):
         return None
-    expected_names = [name for _, name in epub_export_targets(slug, mode)]
+    expected_names = [name for _, name in epub_export_targets(slug, mode, lang_out)]
     files = mode_record.get("files", [])
     hashes = mode_record.get("hashes", {})
     if files != expected_names:
@@ -1559,10 +1607,10 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
     from epub_worker import inspect_epub, translate_epub_with_library, valid_epub_file
 
     if mode not in MODES or not source.is_file():
-        raise TranslationIssue("Không đọc được tệp EPUB. Hãy chọn lại tệp .epub hợp lệ.")
+        raise TranslationIssue(tr("Could not read the EPUB. Choose a valid file."))
     all_chapters = inspect_epub(source)
     if not all_chapters:
-        raise TranslationIssue("Không tìm thấy chương văn bản trong tệp EPUB (hoặc sách bị khóa DRM).")
+        raise TranslationIssue(tr("No readable EPUB chapters found. The book may be protected."))
 
     output = root / "output"
     selected_indices = None
@@ -1581,8 +1629,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
     total_chaps = len(plan)
 
     raw = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
-    effective_lang_in = (lang_in or raw.get("translation", {}).get("lang_in", "en")).strip().lower()
-    effective_lang_out = (lang_out or raw.get("translation", {}).get("lang_out", "vi")).strip().lower()
+    effective_lang_in, effective_lang_out = document_languages(raw.get("translation", {}), lang_in, lang_out)
     glossaries = snapshot_glossaries(root, raw) if effective_lang_out == "vi" else []
     source_stat = source.stat()
     source_hash = digest(source)
@@ -1593,7 +1640,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
             source_stat.st_dev, source_stat.st_ino, source_stat.st_size,
             source_stat.st_mtime_ns, source_stat.st_ctime_ns,
         ):
-            raise TranslationIssue("Tệp EPUB gốc đã thay đổi trong lúc dịch. Chọn lại tệp và bấm Dịch.")
+            raise TranslationIssue(tr("The EPUB changed during translation. Select the original again and restart."))
 
     verify_source()
     profile_parts = [
@@ -1608,7 +1655,11 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
     profile_hash = identity([base_profile, qa_pass]) if qa_pass else base_profile
     metadata = {"sha256": source_hash, "mode": mode, "profile": profile_hash}
     slug = book_slug(source)
-    book_dir = output / f"{slug} [qa-{profile_hash[:12]}]" if qa_pass else output / slug
+    # Keep the original English-to-Vietnamese directory for existing checkpoints.
+    # Other language pairs need their own bilingual files and progress records.
+    edition = slug if (effective_lang_in, effective_lang_out) == ("en", "vi") else (
+        f"{slug} [{effective_lang_in}-{effective_lang_out}]")
+    book_dir = output / f"{slug} [qa-{profile_hash[:12]}]" if qa_pass else output / edition
     book_dir.mkdir(parents=True, exist_ok=True)
     cache_tag = f"epub-cache-{source_hash[:16]}-{base_profile[:12]}"
     cache_dir = (root / "output" / ".epub-cache" / cache_tag)
@@ -1626,7 +1677,8 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
                         with suppress(OSError):
                             shutil.copy2(cached_entry, dest_entry)
 
-    reused_book = validate_completed_epub(book_dir, slug, metadata, mode, total_chaps)
+    reused_book = validate_completed_epub(book_dir, slug, metadata, mode, total_chaps,
+                                         lang_out=effective_lang_out)
     if reused_book is not None:
         verify_source()
         archive_book_qa(book_dir, mode)
@@ -1708,7 +1760,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
          book_dir=str(book_dir), chapters=[chapter_ui_payload(c, book_dir) for c in chapter_states])
 
     session = ProviderSession(root, settings, raw, route)
-    targets = epub_export_targets(slug, mode)
+    targets = epub_export_targets(slug, mode, effective_lang_out)
     target_names = [name for _, name in targets]
     primary_name = target_names[0]
     exported_files = []
@@ -1790,7 +1842,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
             chap_clock = now_t
             if telemetry:
                 telemetry.context["chapter_index"] = chap_idx
-                telemetry.log("INFO", "Đã lưu checkpoint của chương", duration_ms=round(dur * 1000))
+                telemetry.log("INFO", tr("Chapter progress saved"), duration_ms=round(dur * 1000))
             prov = session.active
             provider_name = (provenance or {}).get("provider", prov.name if prov else "")
             model = (provenance or {}).get("model", prov.model if prov else "")
@@ -1798,8 +1850,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
                 saved_source = (provider_name, model)
                 if saved_source not in session.completed_sources:
                     session.completed_sources.add(saved_source)
-                    emit("notice", message=f"Giữ chương đã lưu từ {provider_name} · {model}. "
-                         f"Chương chưa có checkpoint sẽ dùng {prov.name} · {prov.model}.")
+                    emit("notice", message=tr("Saved chapters keep {0} · {1}. New chapters will use {2} · {3}.", provider_name, model, prov.name, prov.model))
 
             pos = next((i for i, item in enumerate(chapter_states) if item["index"] == chap_idx), None)
             if pos is None:
@@ -1926,7 +1977,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
         verify_source()
         if not valid_epub_file(stage_epub):
             stage_epub.unlink(missing_ok=True)
-            raise TranslationIssue("Tệp EPUB sau khi dịch không hợp lệ.")
+            raise TranslationIssue(tr("Invalid translated EPUB."))
         with stage_epub.open("rb") as stream:
             os.fsync(stream.fileno())
         stage_epub.replace(final_epub)
@@ -1934,7 +1985,7 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
 
     verify_source()
     if digest(source) != source_hash:
-        raise TranslationIssue("Tệp EPUB gốc đã thay đổi trong lúc dịch. Chọn lại tệp và bấm Dịch.")
+        raise TranslationIssue(tr("The EPUB changed during translation. Select the original again and restart."))
 
     for st in chapter_states:
         if st["status"] == "skipped":
@@ -1947,10 +1998,10 @@ def translate_epub(root, source, mode, settings, stop, preview=False, route="clo
 
     from translation_quality import epub_output_report
 
-    representative = next((name for name in exported_files if name.endswith("-vi.epub")), exported_files[0])
+    representative = dict(targets).get("mono", exported_files[0])
     selected_paths = [st["archive_path"] for st in chapter_states if st["status"] == "done"]
     epub_qa = epub_output_report(source, book_dir / representative, selected_paths,
-                                 "mono" if representative.endswith("-vi.epub") else "dual",
+                                 "mono" if mode != "dual" else "dual",
                                  effective_lang_in, effective_lang_out)
     write_book_qa(book_dir, mode, epub_qa)
 
@@ -2001,9 +2052,9 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
                        lang_in=lang_in, lang_out=lang_out, chapters_spec=chapters_spec, skip_chapters=skip_chapters, qa_pass=qa_pass)
         return
     if mode not in MODES or (total_pdf_pages := pdf_pages(source)) < 1:
-        raise TranslationIssue("Không đọc được PDF. Chọn lại tệp PDF đầy đủ và đã bỏ mật khẩu.")
+        raise TranslationIssue(tr("Could not read the PDF. Choose a complete file without a password."))
     if route == "ollama" and sys.platform != "darwin":
-        raise TranslationIssue("Dịch PDF qua Ollama cần sandbox của macOS. Trên Linux hoặc WSL2, hãy dùng --route cloud cho PDF.")
+        raise TranslationIssue(tr("Local PDF translation requires macOS. Use the cloud route on Linux or WSL2."))
     output = root / "output"
     raw = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
     config = cli_config(raw, settings)
@@ -2013,11 +2064,8 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
 
         config["pdf_deep"] = dict(raw.get("pdf_deep", {}))
         config["pdf_deep"].pop("default_engine", None)
-    if lang_in:
-        config["translation"]["lang_in"] = str(lang_in).strip().lower()
-    if lang_out:
-        config["translation"]["lang_out"] = str(lang_out).strip().lower()
-    eff_lang_out = config["translation"].get("lang_out", "vi")
+    eff_lang_in, eff_lang_out = document_languages(config["translation"], lang_in, lang_out)
+    config["translation"].update(lang_in=eff_lang_in, lang_out=eff_lang_out)
     raw_lang_out = str(raw.get("translation", {}).get("lang_out", "vi")).strip().lower()
     if eff_lang_out == "vi":
         config["translation"].setdefault("primary_font_family", "serif")
@@ -2038,7 +2086,7 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
             source_stat.st_dev, source_stat.st_ino, source_stat.st_size,
             source_stat.st_mtime_ns, source_stat.st_ctime_ns,
         ):
-            raise TranslationIssue("PDF gốc đã thay đổi trong lúc dịch. Chọn lại tệp và bấm Dịch.")
+            raise TranslationIssue(tr("The PDF changed during translation. Select the original again and restart."))
 
     verify_source()
     with pymupdf.open(source) as doc:
@@ -2094,7 +2142,8 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
                 plan = build_chapter_plan(doc, pages, chunk_size=chunk_size, max_chapter_pages=MAX_TOC_CHAPTER_PAGES)
             write_receipt(plan_file, {"batch_size": chunk_size, "chapters": plan})
 
-        reused_book = validate_completed_book(book_dir, slug, metadata, mode, pages, alternating, plan)
+        reused_book = validate_completed_book(book_dir, slug, metadata, mode, pages, alternating, plan,
+                                             lang_out=eff_lang_out)
         if reused_book is not None:
             verify_source()
             archive_book_qa(book_dir, mode)
@@ -2320,16 +2369,17 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
 
         verify_source()
         if digest(source) != source_hash:
-            raise TranslationIssue("PDF gốc đã thay đổi trong lúc dịch. Chọn lại tệp và bấm Dịch.")
+            raise TranslationIssue(tr("The PDF changed during translation. Select the original again and restart."))
         emit_stage("rendering")
         with TemporaryDirectory(prefix=".merge-", dir=book_dir) as temp:
             stage = Path(temp) / "result"
             stage.mkdir()
             merge_inputs = [(folder, receipt) for _, folder, receipt in completed_chapters]
             merged_files, merged_pages = merge_chapters(doc, stage, slug, merge_inputs, mode, alternating,
-                                                       total_pdf_pages, config["pdf"].get("dual_translate_first", False))
+                                                       total_pdf_pages, config["pdf"].get("dual_translate_first", False),
+                                                       lang_out=eff_lang_out)
             if digest(source) != source_hash:
-                raise TranslationIssue("PDF gốc đã thay đổi trong lúc ghép. Chọn lại PDF.")
+                raise TranslationIssue(tr("The PDF changed during merging. Select the original again."))
             for name in merged_files:
                 atomic_copy(stage / name, book_dir / name)
 
@@ -2430,14 +2480,14 @@ def probe_pdf(root, provider):
             raise TranslationIssue(provider_failure(provider, outcome))
         files = list(output.glob("*.mono.pdf"))
         if len(files) != 1 or pdf_pages(files[0]) != 1:
-            raise TranslationIssue("Mẫu thử không tạo được PDF một trang hợp lệ.")
+            raise TranslationIssue(tr("The test did not produce a valid one-page PDF."))
         with pymupdf.open(files[0]) as document:
             translated = " ".join(document[0].get_text().split())
         normalized = unicodedata.normalize("NFC", translated).casefold()
         compact = re.sub(r"\s+", "", translated)
         if ("bộ cân bằng tải" not in normalized or "máy chủ" not in normalized
                 or "{{NODE_ID}}" not in compact or "E=mc^2" not in compact):
-            raise TranslationIssue("PDF thử chưa đạt: cần tiếng Việt, thuật ngữ ‘bộ cân bằng tải’, {{NODE_ID}} và E=mc^2.")
+            raise TranslationIssue(tr("PDF check failed. Verify the Vietnamese translation, terminology, placeholders and equations."))
         return translated
 
 
@@ -2486,7 +2536,7 @@ def start_ollama_service():
         pass
     cli_bin = ollama_binary()
     if not cli_bin:
-        raise TranslationIssue("Chưa cài đặt Ollama trên máy. Hãy cài qua Homebrew (brew install --cask ollama-binary).")
+        raise TranslationIssue(tr("Install Ollama on this Mac first."))
     plist = Path.home() / "Library" / "LaunchAgents" / "local.ollama.serve.plist"
     uid = os.getuid()
     if plist.is_file():
@@ -2514,7 +2564,7 @@ def start_ollama_service():
             return
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             time.sleep(0.4)
-    raise TranslationIssue("Đã gọi khởi động nhưng Ollama chưa phản hồi tại 127.0.0.1:11434.")
+    raise TranslationIssue(tr("Ollama started but has not responded on the local port."))
 
 
 def manage_sources(root, action, value):
@@ -2540,20 +2590,20 @@ def manage_sources(root, action, value):
         return
     if action == "ollama-start":
         start_ollama_service()
-        emit("management-done", message="Đã bật dịch vụ Ollama tại 127.0.0.1:11434.")
+        emit("management-done", message=tr("Ollama is running."))
         return
     if action == "ollama-stop":
         stopped = stop_ollama_models(value.strip())
-        emit("management-done", message=f"Đã giải phóng RAM Ollama (ollama stop {', '.join(stopped)}).")
+        emit("management-done", message=tr("Unloaded {0} from Ollama.", ', '.join(stopped)))
         return
     if action == "prepare-assets":
         from babeldoc.assets.assets import warmup
         warmup()
-        emit("management-done", message="Đã chuẩn bị tài nguyên PDF.")
+        emit("management-done", message=tr("PDF resources are ready."))
         return
     if action == "ollama-pull":
         if value not in OLLAMA_MODELS:
-            raise TranslationIssue("Chọn model trong Dịch trên Mac trước khi tải.")
+            raise TranslationIssue(tr("Select a model in Ollama settings before downloading."))
         try:
             with httpx.Client(timeout=httpx.Timeout(120, connect=4), trust_env=False) as client:
                 with client.stream("POST", f"{OLLAMA_HOST}/api/pull", json={"model": value}) as response:
@@ -2561,16 +2611,16 @@ def manage_sources(root, action, value):
                     for line in response.iter_lines():
                         item = json.loads(line)
                         if item.get("error"):
-                            raise TranslationIssue("Ollama không tải được model. Kiểm tra kết nối và dung lượng trống.")
+                            raise TranslationIssue(tr("Ollama could not download the model. Check your connection and free disk space."))
                         total, done = item.get("total"), item.get("completed")
                         if total and done is not None:
-                            emit("management-progress", message="Đang tải model…", fraction=done / total)
+                            emit("management-progress", message=tr("Downloading model…"), fraction=done / total)
                         if item.get("status") == "success":
-                            emit("management-done", message=f"Đã tải {value}.")
+                            emit("management-done", message=tr("Downloaded {0}.", value))
                             return
-            raise TranslationIssue("Lượt tải model chưa hoàn tất. Kiểm tra Ollama rồi thử lại.")
+            raise TranslationIssue(tr("Model download incomplete. Check Ollama and try again."))
         except (httpx.HTTPError, ValueError, KeyError):
-            raise TranslationIssue("Không tải được model. Mở Ollama, kiểm tra mạng và thử lại.") from None
+            raise TranslationIssue(tr("Download failed. Open Ollama, check the connection and try again.")) from None
 
     provider, stamp = (ollama_provider(value) if action == "ollama-check" else
                        (preset_provider(value), None))
@@ -2581,18 +2631,18 @@ def manage_sources(root, action, value):
         check_record(root, value, fingerprint, False)
         raise
     check_record(root, value, fingerprint, True)
-    status = "Dùng được offline" if action == "ollama-check" else "Đã kiểm chứng Anh → Việt"
+    status = tr("Ready for offline use") if action == "ollama-check" else tr("English to Vietnamese verified")
     emit("management-done", message=f"{status}. {translated}")
 
 
 def inspect_document(file_path: Path):
     if not file_path or not file_path.is_file():
-        raise TranslationIssue("Không tìm thấy tệp tài liệu.")
+        raise TranslationIssue(tr("Document not found."))
     if file_path.suffix.lower() == ".epub":
         from epub_worker import inspect_epub
         chaps = inspect_epub(file_path)
         if not chaps:
-            raise TranslationIssue("Không đọc được danh sách chương EPUB (hoặc sách bị khóa DRM).")
+            raise TranslationIssue(tr("Could not read EPUB chapters. The book may be protected."))
         ui_chaps = [
             {
                 "index": c["index"],
@@ -2609,7 +2659,7 @@ def inspect_document(file_path: Path):
         emit("inspect-doc", format="epub", pages=len(ui_chaps), chapters=ui_chaps, path=str(file_path))
         return
     if (total := pdf_pages(file_path)) < 1:
-        raise TranslationIssue("Không đọc được PDF. Chọn tệp PDF đầy đủ và đã bỏ mật khẩu.")
+        raise TranslationIssue(tr("Could not read the PDF. Choose a complete file without a password."))
     with pymupdf.open(file_path) as doc:
         plan = build_chapter_plan(doc, total, chunk_size=DEFAULT_CHUNK_PAGES, max_chapter_pages=MAX_TOC_CHAPTER_PAGES)
     ui_chaps = [
@@ -2640,8 +2690,9 @@ def main():
     parser.add_argument("--ui-owner", type=int)
     parser.add_argument("--route", choices=("cloud", "ollama"), default="cloud")
     parser.add_argument("--preview", action="store_true")
-    parser.add_argument("--lang-in", default="")
-    parser.add_argument("--lang-out", default="")
+    parser.add_argument("--list-languages", action="store_true", help="List supported document and interface languages")
+    parser.add_argument("--lang-in", default="", metavar="CODE", help="Source language code or auto")
+    parser.add_argument("--lang-out", default="", metavar="CODE", help="Target language code, e.g. en, zh, hi, ja, ru")
     parser.add_argument("--pages", default="")
     parser.add_argument("--chapters", default="")
     parser.add_argument("--qa-pass", default="")
@@ -2662,13 +2713,18 @@ def main():
     parser.add_argument("--value", default="")
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args()
+    if args.list_languages:
+        print("auto\tDetect automatically (source only)")
+        for code, name in LANGUAGES.items():
+            print(f"{code}\t{name}")
+        return 0
     if not args.action and not (args.file and args.output_mode and args.stop):
-        parser.error("Cần --file, --output-mode và --stop khi dịch PDF.")
+        parser.error(tr("Specify the input, output mode and stop file for PDF translation."))
     if args.qa_pass and (args.action or args.preview or not args.file or
                          not (args.chapters if args.file.suffix.lower() == ".epub" else args.pages)):
         parser.error("--qa-pass requires --pages for PDF or --chapters for EPUB, with no preview")
     if args.action == "check-preset" and args.value not in FREE_PRESETS:
-        parser.error("Preset kiểm tra không hợp lệ.")
+        parser.error(tr("Invalid test preset."))
     root = args.root.resolve()
     settings = read_json(root / ".app-state" / "settings.json")
     output = root / "output"
@@ -2687,12 +2743,12 @@ def main():
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise TranslationIssue("Một phiên dịch đang chạy. Đợi phiên đó dừng rồi bấm Tiếp tục.") from None
+                raise TranslationIssue(tr("Another translation is running. Wait for it to stop and select Resume.")) from None
             if args.action:
                 manage_sources(root, args.action, args.value)
             else:
                 telemetry = TaskTelemetry(logs, str(args.task_id or uuid4()))
-                telemetry.log("INFO", "Bắt đầu tác vụ dịch")
+                telemetry.log("INFO", tr("Starting translation"))
                 emit_stage("preparing")
                 finished = Event()
                 if args.ui_owner:
@@ -2722,11 +2778,11 @@ def main():
     except TranslationIssue as error:
         emit("error", message=str(error))
     except FileNotFoundError:
-        emit("error", message="Thiếu tệp tài liệu gốc (.pdf/.epub), config.toml hoặc glossary. Kiểm tra tệp rồi chọn lại.")
+        emit("error", message=tr("Source document, configuration or glossary missing. Check the files and try again."))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         if telemetry:
-            telemetry.log("ERROR", f"Trình dịch dừng ở bước {telemetry.stage} ({type(error).__name__}).")
-        emit("error", message="Không đọc hoặc ghi được dữ liệu dự án. Kiểm tra cài đặt, quyền ghi và dung lượng trống rồi thử lại.")
+            telemetry.log("ERROR", tr("Translation stopped at {0} ({1}).", telemetry.stage, type(error).__name__))
+        emit("error", message=tr("Could not read or write project data. Check the installation, permissions and disk space."))
     return 1
 
 

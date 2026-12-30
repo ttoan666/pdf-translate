@@ -230,7 +230,7 @@ class Integration(unittest.TestCase):
             first = self.execute(root, path, "both")
             self.assertEqual([(e["done"], e["provider"]) for e in first if e["event"] == "checkpoint"],
                              [(2, "primary"), (4, "backup")], first)
-            self.assertIn("hết hạn mức", first[-1]["message"])
+            self.assertIn("quota or credit exhausted", first[-1]["message"])
             self.assertNotIn("paid", [r for r, _ in requests])
 
             book_dir = root / "output" / "Sách kỹ thuật mẫu"
@@ -265,14 +265,14 @@ class Integration(unittest.TestCase):
 
             replies["primary"] = rate_limit_once
             events = self.execute(root, path, "mono")
-            self.assertTrue(any("Thử lại sau" in event.get("message", "") for event in events))
+            self.assertTrue(any("Retrying in" in event.get("message", "") for event in events))
             self.assertEqual(events[-1]["event"], "done")
             self.assertEqual({r for r, _ in requests}, {"primary"})
 
             requests.clear()
             replies["primary"] = lambda _: (400, "context_length_exceeded")
             events = self.execute(root, path, "dual")
-            self.assertIn("vượt giới hạn ngữ cảnh", events[-1]["message"])
+            self.assertIn("exceeds the context limit", events[-1]["message"])
             self.assertEqual({r for r, _ in requests}, {"primary"})
 
     def test_wrong_and_missing_key(self):
@@ -282,8 +282,8 @@ class Integration(unittest.TestCase):
             names = [("missing", "free", ""), ("wrong", "free", "bad-key"), ("paid", "paid", FAKE_KEY)]
             configure(root, port, names)
             events = self.execute(root, path, "mono")
-            self.assertTrue(any("chưa có khóa" in event.get("message", "") for event in events))
-            self.assertIn("Khóa API bị từ chối", events[-1]["message"])
+            self.assertTrue(any("No key saved" in event.get("message", "") for event in events))
+            self.assertIn("API key rejected", events[-1]["message"])
             self.assertEqual({r for r, _ in requests}, {"wrong"})
 
 

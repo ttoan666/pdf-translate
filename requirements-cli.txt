@@ -10,3 +10,5 @@ playwright==1.66.0
 httpx
 PyMuPDF
 tomlkit
+uharfbuzz>=0.57,<1
+fonttools>=4.55,<5

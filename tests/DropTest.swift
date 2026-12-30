@@ -11,6 +11,8 @@ struct DropTest {
         precondition(supportedIDs.contains("org.idpf.epub-container"))
         precondition(supportedIDs.contains("com.apple.ibooks.epub"))
 
+        try checkLanguages(root: root.appendingPathComponent("Language QA"))
+        try checkEndpoints(root: root.appendingPathComponent("API QA"))
         let onePDF = root.appendingPathComponent("Tập một.pdf")
         let twoEPUB = root.appendingPathComponent("Sách AI.epub")
         let threeEPUB = root.appendingPathComponent("Sách Finder.epub")
@@ -128,7 +130,7 @@ struct DropTest {
         precondition(fromLegacyQueue.jobs.count == 1)
         let completed = fromLegacyQueue.jobs[0]
         precondition(completed.phase == .completed && completed.lastError == nil && completed.progressFraction == 1)
-        precondition(completed.languageBadge == nil)
+        precondition(completed.languageBadge == "EN → VI")
         let encoded = try JSONEncoder().encode(completed)
         let serialized = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         precondition(serialized?["phase"] as? String == "completed")
@@ -146,6 +148,74 @@ struct DropTest {
         try checkModeBoundPDFs(root: root)
         try await checkOptionsAndTwoLevelControls(root: root)
         print("OK: mixed PDF+EPUB drop handler, route switching, partial/corrupt JSON recovery, default EPUB dual mode, Bilibili removal, Ollama 12B defaults, private key storage.")
+    }
+
+    @MainActor static func checkEndpoints(root: URL) throws {
+        let app = Controller(root: root, autoPollOllama: false)
+        let https = "https://api.example.org/v1"
+        for base in [https, "http://localhost:11434/v1", "http://[::1]:8080/v1"] {
+            precondition(Provider.validURL(base))
+        }
+        for base in ["http://api.example.org", "https://user@example.org", https + "?secret", https + "#x",
+                     "https://example.org:65536", "", "https://example.org/a b"] {
+            precondition(!Provider.validURL(base))
+        }
+        var options = app.settings
+        var custom = Provider(id: "custom-01", name: "Example", url: https, model: "test",
+                              enabled: true, cost: .free)
+        options.providers = [custom]
+        try app.saveSettings(options, keys: [custom.id: "fixture"])
+        precondition(app.keyExists(custom.id, for: https) && app.activeCloudSummary == "Example")
+        precondition(!app.keyExists(custom.id, for: "https://other.example.org/v1"))
+        let reopened = Controller(root: root, autoPollOllama: false)
+        precondition(reopened.settings.providers.first?.enabled == false)
+        for unsafe in ["..", "../settings", "id/name", "", "a\n", String(repeating: "a", count: 81)] {
+            custom.id = unsafe
+            options.providers = [custom]
+            precondition(!app.keyExists(unsafe))
+            do {
+                try app.saveSettings(options, keys: [unsafe: "fixture"])
+                preconditionFailure("invalid provider identifier")
+            } catch {}
+            do {
+                try app.removeKey(unsafe)
+                preconditionFailure("invalid key location")
+            } catch {}
+        }
+        try app.removeKey("custom-01")
+        precondition(!app.keyExists("custom-01"))
+        print("OK: API endpoint validation, key binding, private storage, provider IDs and disabled preset.")
+    }
+
+    @MainActor static func checkLanguages(root: URL) throws {
+        let app = Controller(root: root, autoPollOllama: false)
+        precondition(AppLanguage.targets.count == 25 && !AppLanguage.targets.contains(.auto))
+        precondition(app.settings.interfaceLanguage == .en && AppStrings.text("Settings") == "Settings")
+        app.add([root.appendingPathComponent("one.pdf")])
+        precondition(app.jobs[0].langIn == "auto" && app.jobs[0].langOut == "en")
+        var draft = app.settings
+        draft.defaultSource = .zh
+        draft.defaultTarget = .hi
+        try app.saveSettings(draft, keys: [:])
+        app.setInterfaceLanguage(.vi)
+        precondition(AppStrings.text("Settings") == "Cài đặt")
+        let literal = "x{1}% – résumé"
+        precondition(AppStrings.text("Pages {0}–{1}", [literal, 4]) == "Trang \(literal)–4")
+        app.add([root.appendingPathComponent("two.epub")])
+        precondition(app.jobs[0].langOut == "en" && app.jobs[1].langIn == "zh" && app.jobs[1].langOut == "hi")
+        let saved = Controller(root: root, autoPollOllama: false)
+        precondition(saved.settings.interfaceLanguage == .vi && saved.settings.defaultTarget == .hi)
+        saved.setInterfaceLanguage(.ja)
+        precondition(saved.settings.defaultSource == .zh && saved.settings.defaultTarget == .hi)
+        precondition(AppStrings.text("Settings") != "Settings")
+        saved.setInterfaceLanguage(.en)
+        let legacy = try JSONDecoder().decode(Settings.self, from: Data("{}".utf8))
+        precondition(legacy.interfaceLanguage == .en && legacy.defaultSource == .en && legacy.defaultTarget == .vi)
+        draft.defaultSource = .hi
+        precondition(!draft.validLanguages)
+        draft.defaultTarget = .auto
+        precondition(!draft.validLanguages)
+        print("OK: Independent interface and document languages, safe interpolation and legacy preferences.")
     }
 
     @MainActor static func checkModeBoundPDFs(root: URL) throws {
@@ -181,6 +251,13 @@ struct DropTest {
         precondition(app.pdfForJob(new, dual: true) == nil)
         new.publishedFiles = [mono.lastPathComponent, oldDual.lastPathComponent]
         precondition(app.pdfForJob(new, dual: true) == oldDual.path)
+        let russian = book.appendingPathComponent("Lecture_1-ru-full.pdf")
+        try Data().write(to: russian)
+        new.langOut = "ru"
+        precondition(app.pdfForJob(new) == nil)
+        new.primaryFile = russian.path
+        new.publishedFiles = [russian.lastPathComponent, oldDual.lastPathComponent]
+        precondition(app.pdfForJob(new) == russian.path && app.pdfForJob(new, dual: true) == oldDual.path)
         print("OK: PDF/EPUB modes are independent and result/chapter paths follow the pinned PDF mode.")
     }
 
@@ -188,7 +265,8 @@ struct DropTest {
         let work = root.appendingPathComponent("lifecycle")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let stub = #"""
-        import fcntl, json, sys, time
+        import fcntl, json, os, sys, time
+        assert os.environ["DICH_UI_LANGUAGE"] == "en"
         from pathlib import Path
         def arg(key): return sys.argv[sys.argv.index(key) + 1]
         def emit(event, **kwargs): print(json.dumps(dict(event=event, **kwargs)), flush=True)
@@ -278,8 +356,8 @@ struct DropTest {
         precondition(completed.reviewPages == [3, 7] && completed.retainedPages == [7])
         let restored = try JSONDecoder().decode([PDFJob].self, from: Data(contentsOf: queue))
         precondition(restored[1].reviewPages == [3, 7] && restored[1].retainedPages == [7])
-        precondition(restored[1].reviewBadge == "Kiểm tra 2 trang")
-        precondition(restored[0].unresolvedSegments == 2 && restored[0].reviewBadge == "Kiểm tra 2 đoạn")
+        precondition(restored[1].reviewBadge == "Pages to review · 2")
+        precondition(restored[0].unresolvedSegments == 2 && restored[0].reviewBadge == "Segments to review · 2")
         precondition(restored[0].qualityReport?.path == work.appendingPathComponent(".work/quality-mono.json").path)
         precondition(restored[2].reviewBadge == nil && restored[2].qualityReport == nil)
         precondition(restored[2].reviewPages == nil && restored[2].retainedPages == nil)

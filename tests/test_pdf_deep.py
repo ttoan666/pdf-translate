@@ -155,7 +155,7 @@ Ngay sau lời mở đầu.
             with self.assertRaises(RequestFailed):
                 read_vision_page(*args)
             self.assertFalse(checkpoint.exists())
-            self.assertIn("Trang 2", event.call_args.kwargs["message"])
+            self.assertIn("page 2", event.call_args.kwargs["message"])
             self.assertEqual(read_vision_page(*args), valid)
             self.assertEqual(read_vision_page(*args), valid)
             self.assertEqual(reader.request.call_count, 3)

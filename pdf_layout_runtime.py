@@ -17,13 +17,18 @@ ACCENT = re.compile(r"[ˆ˙^˜¯¨˘]+")
 LIST = re.compile(r"^\s*(?:(\d{1,3})[.)]|([-•]))\s+\S")
 MATH_TOKEN = re.compile(r"ZXM[0-9A-Z]{3}Q")
 CITATION = re.compile(r"\[\d+(?:\s*[,–-]\s*\d+)*\]")
-COMPOUND_ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]+(?:[-–/][A-Z][A-Z0-9]+)+\b")
-INDEXED_NAME = re.compile(r"(?<![\w{])[A-Za-zΑ-Ωα-ω](?:[0-9]{1,4}|[₀-₉]{1,4}|[⁰¹²³⁴-⁹]{1,4})(?![\w}])")
 QUANTITY = r"(?:[+−±-][ \t]*)?\d+(?:[.,]\d+)*(?:[eE][+\-−]?\d+)?"
 NUMBER = re.compile(QUANTITY + r"(?:[ \t]*%)?")
 UNIT = (r"(?:°[CF]|dB|rpm|rad|[pnuµμmckMGT]?(?:Hz|Pa|Wh|Ah|mol|[mgsLNWVAKJΩFH])|h)"
         r"(?:\^[23]|[²³])?")
-MEASUREMENT = re.compile(rf"(?<!\w)({QUANTITY})\s*({UNIT}(?:\s*[/·]\s*{UNIT}){{0,2}})(?!\w)")
+# Han, Kana and Thai prose can touch a measurement or a formula. Korean
+# particles can also directly follow a unit, e.g. "21 °C입니다".
+WORD_EDGE = r"[^\W\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]"
+COMPOUND_ACRONYM = re.compile(rf"(?<!{WORD_EDGE})[A-Z][A-Z0-9]+(?:[-–/][A-Z][A-Z0-9]+)+(?!{WORD_EDGE})")
+INDEXED_NAME = re.compile(
+    rf"(?<!{WORD_EDGE})(?<!\{{)[A-Za-zΑ-Ωα-ω](?:[0-9]{{1,4}}|[₀-₉]{{1,4}}|[⁰¹²³⁴-⁹]{{1,4}})(?!{WORD_EDGE})(?!\}})"
+)
+MEASUREMENT = re.compile(rf"(?<!{WORD_EDGE})({QUANTITY})\s*({UNIT}(?:\s*[/·]\s*{UNIT}){{0,2}})(?!{WORD_EDGE})")
 
 # A parser can leave short inline equations in ordinary prose instead of
 # producing a math token. Match explicit operators and short operands only.
@@ -33,7 +38,7 @@ _INDEX = rf"(?:[₀-₉⁰¹²³⁴-⁹0-9]{{1,4}}|_(?:{_LETTER}|\d{{1,4}}))?"
 _POWER = r"(?:\^[+−-]?\d{1,3})?"
 _VAR = rf"{_LETTER}{{1,2}}{_INDEX}{_POWER}"
 _MAGNITUDE = r"(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][+−-]?\d+)?"
-_UNIT_EXPR = rf"[ \t\u00a0\u202f]*(?:{UNIT}(?:[ \t\u00a0\u202f]*[/·][ \t\u00a0\u202f]*{UNIT}){{0,2}}|%)(?!\w)"
+_UNIT_EXPR = rf"[ \t\u00a0\u202f]*(?:{UNIT}(?:[ \t\u00a0\u202f]*[/·][ \t\u00a0\u202f]*{UNIT}){{0,2}}|%)(?!{WORD_EDGE})"
 _SCALAR = rf"(?:{_MAGNITUDE}(?:{_UNIT_EXPR}|{_VAR})?|{_VAR})"
 _OP = r"[ \t\u00a0\u202f]*[+−*/×·÷±-][ \t\u00a0\u202f]*"
 _GROUP = rf"\([ \t\u00a0\u202f]*[+−-]?{_SCALAR}(?:{_OP}{_SCALAR}){{0,5}}[ \t\u00a0\u202f]*\){_POWER}"
@@ -43,9 +48,9 @@ _RELATION = r"[ \t\u00a0\u202f]*[=≤≥≈≠][ \t\u00a0\u202f]*[+−±-]?[ \t\
 # exponent, unsupported operator or longer expression as ordinary prose.
 _SIDE = rf"(?>{_ATOM})(?:{_OP}(?>{_ATOM})){{0,12}}+"
 INLINE_EQUATION = re.compile(
-    rf"(?<![\w./?&#%=_^])(?:{_LETTER}{_GROUP}|{_VAR})(?:{_OP}(?>{_ATOM})){{0,8}}+"
+    rf"(?<!{WORD_EDGE})(?<![./?&#%=_^])(?:{_LETTER}{_GROUP}|{_VAR})(?:{_OP}(?>{_ATOM})){{0,8}}+"
     rf"(?:{_RELATION}{_SIDE}){{1,4}}+"
-    r"(?![\w(&#^]|[.,]\d|[ \t\u00a0\u202f]*[=≤≥≈≠+−*/×·÷±-])"
+    rf"(?!{WORD_EDGE})(?![(&#^]|[.,]\d|[ \t\u00a0\u202f]*[=≤≥≈≠+−*/×·÷±-])"
 )
 
 
@@ -403,6 +408,41 @@ def intact_prose_boxes(page, boxes):
     return [box for i, box in enumerate(boxes) if i not in discarded]
 
 
+def complete_prose_edges(page, boxes, lines):
+    """Recover a clipped first word or last punctuation in an isolated text line.
+
+    A narrow detector box can send the opening article or final period to a
+    separate fallback paragraph. Only extend to the ends of the same PDF span,
+    and never take text from another region or across a column boundary.
+    """
+    regions = [pymupdf.Rect([v for _, v in coords]) for coords, _, _ in boxes]
+    for pos, (coords, confidence, label) in enumerate(boxes):
+        if label != "plain text":
+            continue
+        box = regions[pos]
+        candidates = [line for line in lines if len(line["spans"]) == 1
+                      and box.y0 < (line["bbox"][1] + line["bbox"][3]) / 2 < box.y1
+                      and min(box.x1, line["bbox"][2]) > max(box.x0, line["bbox"][0])]
+        if len(candidates) != 1:
+            continue
+        line = candidates[0]
+        span = line["spans"][0]
+        rect = pymupdf.Rect(line["bbox"])
+        size = span["size"]
+        if (span["flags"] & pymupdf.TEXT_FONT_MONOSPACED or MATH_FACE.search(span["font"])
+                or len(span["text"]) < 36 or box.height > 2.5 * size
+                or min(box.x1, rect.x1) - max(box.x0, rect.x0) < .84 * rect.width
+                or max(box.x0 - rect.x0, rect.x1 - box.x1) > 5.5 * size
+                or (box.x0 <= rect.x0 and box.x1 >= rect.x1)):
+            continue
+        new = pymupdf.Rect(min(box.x0, rect.x0 - .5), box.y0, max(box.x1, rect.x1 + .5), box.y1) & page.rect
+        if any(other.intersects(new) for idx, other in enumerate(regions) if idx != pos):
+            continue
+        boxes[pos] = (native_box(new, label)[0], confidence, label)
+        regions[pos] = new
+    return boxes
+
+
 def restore_citation_links(original, translated, page_map=None, *, dual=False,
                            alternating=False, translated_first=False):
     """Re-anchor source citations after the PDF text moves."""
@@ -473,12 +513,23 @@ def restore_citation(src, dest, existing, link, columns, page_map, placement, tr
     return True
 
 
+def font_locale(code):
+    """BabelDOC chooses its regional Han font from a territory, not the ISO language."""
+    return {"zh": "zh-CN", "ko": "ko-KR"}.get(code.lower(), code)
+
+
 def install_layout_runtime(spellings=None):
     from babeldoc.rust_layout_service import LayoutService
     from pdf_diagnostics import trace
 
     if getattr(LayoutService, "_dich_geometry", False):
         return
+
+    # Resolve only the font lookup in the isolated worker. The translator,
+    # validation, filenames and cache still see the requested language code.
+    from babeldoc.assets import embedding_assets_metadata as fonts
+    get_family = fonts.get_font_family
+    fonts.get_font_family = lambda code: get_family(font_locale(code))
 
     original_begin = LayoutService.begin
     original_next = LayoutService.next_page
@@ -500,6 +551,8 @@ def install_layout_runtime(spellings=None):
             return result
         boxes = intact_prose_boxes(page, boxes)
         lines = list(line_rows(page))
+        trace("detected_regions", page=page.number + 1, boxes=boxes)
+        boxes = complete_prose_edges(page, boxes, lines)
         items = list(list_item_boxes(lines))
         equations = list(protected_equations(page))
         token_blocks = [

@@ -1,14 +1,15 @@
 openaicompatible = true
 
 [translation]
-lang_in = "en"
-lang_out = "vi"
+# New documents default to English. Set the source explicitly for technical material.
+lang_in = "auto"
+lang_out = "en"
 output = "output"
 glossaries = "glossary.csv"
 no_auto_extract_glossary = true
 qps = 4
 pool_max_workers = 4
-primary_font_family = "serif"
+# The engine selects fonts for the target script.
 
 [pdf]
 disable_rich_text_translate = true

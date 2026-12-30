@@ -2,8 +2,80 @@
 set -euo pipefail
 umask 077
 
-source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 target="$HOME/pdf-translate"
+sync_only=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target) target="${2:?Specify a folder after --target}"; shift 2 ;;
+        --sync-only) sync_only=1; shift ;;
+        --help|-h)
+            echo "Usage: bash cai_dat_macos.sh [--target DIRECTORY] [--sync-only]"
+            echo "Close PDF Translate before upgrading. --sync-only copies project files without downloading tools or building."
+            exit 0 ;;
+        *) printf 'Unknown option %s\n' "$1" >&2; exit 1 ;;
+    esac
+done
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ -n "$target" && ! -L "$target" ]] || fail "Choose a regular installation folder."
+mkdir -p -- "$target"
+target="$(cd -- "$target" && pwd -P)"
+[[ "$target" != / && "$target" != "$HOME" ]] || fail "Choose a dedicated application folder."
+if [[ "$source_dir" != "$target" && -e "$target/.git" ]]; then
+    fail "That folder is a Git checkout. Update it with Git and run its own installer, or choose --target."
+fi
+
+# Validate the whole copy list before an upgrade. Never walk through a linked
+# subfolder or copy credentials, app state, input files, logs or translations.
+files=(README.md HUONG_DAN_CAI_DAT.md HUONG_DAN_SU_DUNG.md config.example.toml requirements-cli.txt
+       languages.py configure_api.py batch_translate.py pdf2zh_worker.py pdf_deep_worker.py
+       pdf_deep_render.py epub_worker.py engine_runtime.py pdf_layout.py pdf_layout_runtime.py
+       pdf_quality.py pdf_shaping.py pdf_diagnostics.py translation_quality.py
+       DichPDF.swift build_app.sh cai_dat_macos.sh)
+for path in "$source_dir"/locales/*.json "$source_dir"/tests/test_*.py "$source_dir"/tests/DropTest.swift; do
+    [[ -f "$path" ]] || fail "Incomplete installation source."
+    files+=("${path#"$source_dir"/}")
+done
+preserve=(glossary.csv glossaries/signal-processing-en-vi.csv .gitignore)
+for sub in locales glossaries tests input output logs assets assets/katex assets/katex/contrib assets/katex/fonts .install-backups; do
+    [[ ! -L "$target/$sub" ]] || fail "Refusing to install through a symlink at $sub."
+done
+for name in "${files[@]}" "${preserve[@]}" config.toml; do
+    if [[ "$name" != config.toml ]]; then
+        [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || fail "Missing source file $name."
+    fi
+    [[ ! -L "$target/$name" && ( ! -e "$target/$name" || -f "$target/$name" ) ]] || fail "Unsafe destination $name."
+done
+mkdir -p "$target"/{input,output,logs,locales,glossaries,tests}
+stage="$(mktemp -d "$target/.sync.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+backup=""
+if [[ "$source_dir" != "$target" ]]; then
+    for name in "${files[@]}" "${preserve[@]}"; do
+        src="$source_dir/$name"
+        dst="$target/$name"
+        if [[ -e "$dst" ]]; then
+            case "$name" in glossary.csv|glossaries/*|.gitignore) continue ;; esac
+            if cmp -s "$src" "$dst"; then continue; fi
+            if [[ -z "$backup" ]]; then
+                mkdir -p "$target/.install-backups"
+                backup="$(mktemp -d "$target/.install-backups/$(date +%Y%m%d-%H%M%S).XXXXXX")"
+                printf 'Backing up replaced files in %s\n' "$backup"
+            fi
+            mkdir -p "$(dirname -- "$backup/$name")"
+            cp -p -- "$dst" "$backup/$name"
+        fi
+        cp -- "$src" "$stage/next"
+        mv -f -- "$stage/next" "$dst"
+    done
+fi
+if [[ ! -e "$target/config.toml" ]]; then
+    cp -- "$target/config.example.toml" "$target/config.toml"
+    chmod 600 "$target/config.toml"
+fi
+printf 'Application files ready in %s\n' "$target"
+if [[ "$sync_only" == 1 ]]; then exit 0; fi
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
@@ -11,8 +83,7 @@ if ! command -v uv >/dev/null 2>&1; then
     if command -v brew >/dev/null 2>&1; then
         brew install uv
     else
-        installer="$(mktemp -t uv-install)"
-        trap 'rm -f -- "$installer"' EXIT
+        installer="$stage/uv-install"
         curl -fsSL https://astral.sh/uv/install.sh -o "$installer"
         /bin/sh "$installer"
     fi
@@ -20,38 +91,13 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 if ! command -v ollama >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
-    # Dùng bản binary chính chủ để hỗ trợ đầy đủ TranslateGemma.
+    # Use the official binary for TranslateGemma support.
     brew install --cask ollama-binary
 fi
 
-mkdir -p "$target"/{input,output,logs}
-if [[ "$source_dir" != "$target" ]]; then
-    for name in config.toml config.example.toml requirements-cli.txt glossary.csv batch_translate.py pdf2zh_worker.py pdf_deep_worker.py pdf_deep_render.py epub_worker.py engine_runtime.py pdf_layout.py pdf_layout_runtime.py pdf_quality.py pdf_diagnostics.py translation_quality.py DichPDF.swift build_app.sh cai_dat_macos.sh HUONG_DAN_CAI_DAT.md HUONG_DAN_SU_DUNG.md .gitignore; do
-        if [[ -e "$source_dir/$name" && ! -e "$target/$name" ]]; then
-            cp -- "$source_dir/$name" "$target/$name"
-        fi
-    done
-    extra="glossaries/signal-processing-en-vi.csv"
-    if [[ -f "$source_dir/$extra" && ! -e "$target/$extra" ]]; then
-        mkdir -p "$target/glossaries"
-        cp -- "$source_dir/$extra" "$target/$extra"
-    fi
-    if [[ -d "$source_dir/tests" ]]; then
-        mkdir -p "$target/tests"
-        for test_source in "$source_dir/tests/"*.py "$source_dir/tests/"*.swift; do
-            if [[ -f "$test_source" && ! -e "$target/tests/${test_source##*/}" ]]; then
-                cp -- "$test_source" "$target/tests/"
-            fi
-        done
-    fi
-fi
-if [[ ! -e "$target/config.toml" ]]; then
-    cp -- "$target/config.example.toml" "$target/config.toml"
-fi
-chmod 600 "$target/config.toml"
-
-# requirements-cli.txt đã gồm các gói dùng chung cho PDF, EPUB và Deep.
+# Install the same runtime for PDF, EPUB and Deep.
 uv tool install --python 3.12 --with-requirements "$source_dir/requirements-cli.txt" 'pdf2zh-next==2.10.2'
+"$(uv tool dir)/pdf2zh-next/bin/python" -c 'import uharfbuzz, fontTools, pymupdf, playwright'
 uv tool install marker-pdf
 "$(uv tool dir)/pdf2zh-next/bin/python" -m playwright install chromium
 
@@ -82,6 +128,7 @@ export PATH="$(uv tool dir --bin):$PATH"
 command -v pdf2zh_next
 pdf2zh_next --version
 pdf2zh_next --help > "$target/logs/pdf2zh_next-help.txt"
-printf '\nĐã lưu kết quả --help vào %s/logs/pdf2zh_next-help.txt\n' "$target"
+printf '\nSaved --help output to %s/logs/pdf2zh_next-help.txt\n' "$target"
 
 bash "$target/build_app.sh"
+printf 'Open "%s/Dịch tài liệu.app" and choose Set up an API or Ollama.\n' "$target"

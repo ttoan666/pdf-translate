@@ -21,7 +21,7 @@ RAW_LATEX = re.compile(
     r"""|\\\s*(?:left|right)\s*(?:[()[\]{}.|]|\\[A-Za-z{}|])|\\\s*varepsilon\b|\\\s*Delta\s*_"""
     r"""|<code\b[^>]*\bclass\s*=\s*["'][^"']*\blatex\b""", re.I
 )
-MATH_RENDER_FAILURE = "[Lỗi hiển thị công thức]"
+MATH_RENDER_FAILURE = "[Equation rendering failed]"
 ASSIGNMENT = re.compile(r"(?<!\w)[A-Za-zΑ-Ωα-ω][₀-₉⁰¹²³⁴-⁹0-9]{0,4}\s*[=≤≥≈≠]\s*[+−-]?\d+(?:[.,]\d+)?(?!\w)")
 
 
@@ -629,7 +629,7 @@ def rendered_math_issues(page):
     if RAW_LATEX.search(text):
         findings.append(issue("raw_latex_leak", page.rect, severe=False))
     # This label can wrap when a column is narrow.
-    if MATH_RENDER_FAILURE in " ".join(text.split()):
+    if any(token in " ".join(text.split()) for token in (MATH_RENDER_FAILURE, "[Lỗi hiển thị công thức]")):
         findings.append(issue("math_render_failed", page.rect, severe=False))
     return findings
 
@@ -654,7 +654,14 @@ def reflow_body_metrics(lines):
 
 
 def inspect_reflow(source, rendered, *, compare_prose=False):
-    findings = [issue("invalid_glyph", glyph.box, severe=False) for glyph in glyphs(rendered) if invalid(glyph)]
+    # Chromium maps a shaped cluster to logical text via PDF ActualText.
+    # Its component glyphs can lack individual Unicode mappings, even when
+    # the selectable text and all visible glyph IDs are present.
+    text = rendered.get_text()
+    shaped = ("\ufffd" not in text and re.search(r"[\u0900-\u097f\u0e00-\u0e7f]", text)
+              and b"/ActualText" in rendered.read_contents())
+    findings = [issue("invalid_glyph", glyph.box, severe=False) for glyph in glyphs(rendered)
+                if invalid(glyph) and not (shaped and glyph.gid > 0 and glyph.text == "\ufffd")]
     findings.extend(rendered_math_issues(rendered))
     if abs(source.rect.width - rendered.rect.width) > .8 or rendered.rect.height < source.rect.height - .8:
         findings.append(issue("page_geometry", rendered.rect))

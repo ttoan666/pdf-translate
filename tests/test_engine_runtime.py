@@ -117,7 +117,7 @@ class EngineRuntimeTests(unittest.TestCase):
             self.assertIs(session.run_task(execute, {}, stop), primary)
             self.assertIsNone(session.next_failback_check)
             self.assertEqual(session.switches, 2)
-            self.assertTrue(any("Quay lại nguồn ưu tiên" in call.kwargs.get("message", "")
+            self.assertTrue(any("Returning to the preferred provider" in call.kwargs.get("message", "")
                                 for call in emit.call_args_list))
 
     def test_pdf_literal_filter_keeps_batch_ids_and_mixed_prose(self):
@@ -314,7 +314,7 @@ class EngineRuntimeTests(unittest.TestCase):
                 self.assertFalse(any("PAGE-001" in prompt for _, prompt in calls))
 
     def test_429_retry_after_502_disconnect_and_recovery(self):
-        for fault, expected in ((429, "HTTP 429"), (502, "HTTP 502"), (0, "mất kết nối")):
+        for fault, expected in ((429, "HTTP 429"), (502, "HTTP 502"), (0, "Connection, TLS or DNS error")):
             with self.subTest(fault=fault), TemporaryDirectory() as folder, api() as (port, calls, replies):
                 root = Path(folder)
                 source = epub_fixture(root)

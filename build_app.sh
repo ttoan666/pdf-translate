@@ -5,6 +5,11 @@ stage="$(mktemp -d "$PWD/.build-app.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Dịch tài liệu.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/Resources/locales"
+for lang in vi zh ja ko ru hi es pt fr de it nl pl uk tr id ms th el sv da cs ro hu; do
+  [[ -s "locales/$lang.json" ]] || { echo "Missing interface language: $lang" >&2; exit 1; }
+done
+cp -- locales/*.json "$bundle/Contents/Resources/locales/"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -12,11 +17,11 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleExecutable</key><string>DichTaiLieu</string>
   <key>CFBundleIdentifier</key><string>local.doc-translate.app</string>
-  <key>CFBundleName</key><string>Dịch tài liệu</string>
-  <key>CFBundleDisplayName</key><string>Dịch tài liệu</string>
+  <key>CFBundleName</key><string>PDF Translate</string>
+  <key>CFBundleDisplayName</key><string>PDF Translate</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.5</string>
-  <key>CFBundleVersion</key><string>10</string>
+  <key>CFBundleShortVersionString</key><string>2.6</string>
+  <key>CFBundleVersion</key><string>11</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key>
@@ -47,11 +52,16 @@ xcrun swiftc -swift-version 5 -parse-as-library -O -target "$(uname -m)-apple-ma
   DichPDF.swift -o "$bundle/Contents/MacOS/DichTaiLieu"
 /usr/bin/codesign --force --sign - "$bundle"
 /usr/bin/codesign --verify --strict "$bundle"
-if [[ -d "Dịch tài liệu.app" ]]; then
+if [[ -e "Dịch tài liệu.app" ]]; then
+  [[ -d "Dịch tài liệu.app" && ! -L "Dịch tài liệu.app" ]] || exit 1
   mv -- "Dịch tài liệu.app" "$stage/previous.app"
 fi
-mv -- "$bundle" "Dịch tài liệu.app"
-# Gỡ bản Dịch PDF.app cũ sau khi đã build thành công bản mới để tránh trùng app.
-if [[ -d "Dịch PDF.app" ]]; then
-  rm -rf -- "Dịch PDF.app"
+if ! mv -- "$bundle" "Dịch tài liệu.app"; then
+  if [[ -d "$stage/previous.app" ]]; then
+    trap - EXIT
+    mv -- "$stage/previous.app" "Dịch tài liệu.app"
+    rmdir "$stage" 2>/dev/null || true
+  fi
+  exit 1
 fi
+# Leave separately installed legacy bundles untouched.

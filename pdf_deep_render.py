@@ -14,7 +14,7 @@ from markdown_it import MarkdownIt
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-from pdf_layout_runtime import INLINE_EQUATION
+from pdf_layout_runtime import INLINE_EQUATION, MEASUREMENT
 from pdf_quality import MATH_RENDER_FAILURE
 
 ASSETS = Path(__file__).resolve().parent / "assets/katex"
@@ -39,6 +39,13 @@ STYLE = """
 @page { margin:0 }
 body { box-sizing:border-box; margin:0; color:#202124; font-family:'Noto Serif',serif;
        overflow-wrap:anywhere; print-color-adjust:exact; }
+html:lang(zh) body { font-family:'Noto Serif','Reader CN',serif }
+html:lang(ja) body { font-family:'Noto Serif','Reader JP',serif }
+html:lang(ko) body { font-family:'Noto Serif','Reader KR',serif }
+:is(html:lang(hi),html:lang(th)) body { font-family:'Noto Serif','Reader Complex',sans-serif }
+:is(html:lang(hi),html:lang(th)) :is(p,li,td,th,h1,h2,h3,h4,h5,h6,figcaption) {
+    line-height:1.55; text-align:start;
+}
 main { column-fill:balance; column-gap:20pt; }
 main.columns { column-count:2; }
 main > h1:first-child, table:has(tr > :nth-child(5)), figure.wide { column-span:all; }
@@ -226,6 +233,13 @@ def markdown_html(markdown, figures, page_width=None):
         return f"\n\n{marker}\n\n" if block else marker
 
     tokens = [token for token in MARKDOWN.parse(TOKENS.sub(replace, markdown)) if token.type != "hr"]
+    # Keep values next to their units across narrow columns. Change only
+    # prose tokens, leaving code spans, URLs, and the source Markdown intact.
+    for token in tokens:
+        for child in token.children or ():
+            if child.type == "text":
+                child.content = MEASUREMENT.sub(
+                    lambda match: re.sub(r"[ \t\u202f]+", "\u00a0", match[0]), child.content)
     for idx, token in enumerate(tokens[:-1]):
         inline = tokens[idx + 1]
         if inline.type != "inline":
@@ -296,6 +310,21 @@ class ChromiumRenderer:
                 url = f"/fonts/{path.name}"
                 self.assets[url] = path
                 fonts.append(f"@font-face {{font-family:'Noto Serif';src:url('{url}');font-weight:{weight};font-style:{style}}}")
+        # Prefer installed offline assets for consistent results even on a
+        # minimal Linux host. Load only the glyph ranges used by the page.
+        for region, file, coverage in (
+            ("CN", "SourceHanSerifCN", "U+2E80-9FFF,U+F900-FAFF,U+FF00-FFEF"),
+            ("JP", "SourceHanSerifJP", "U+2E80-9FFF,U+F900-FAFF,U+FF00-FFEF"),
+            ("KR", "SourceHanSerifKR", "U+1100-11FF,U+2E80-9FFF,U+AC00-D7AF,U+F900-FAFF,U+FF00-FFEF"),
+            ("Complex", "GoNotoKurrent", "U+0900-097F,U+0E00-0E7F,U+A8E0-A8FF"),
+        ):
+            for name, weight in (("Regular", 400), ("Bold", 700)):
+                path = font_dir / f"{file}-{name}.ttf"
+                if path.is_file():
+                    url = f"/fonts/{path.name}"
+                    self.assets[url] = path
+                    fonts.append(f"@font-face {{font-family:'Reader {region}';src:url('{url}');"
+                                 f"font-weight:{weight};unicode-range:{coverage}}}")
         self.style = STYLE + "".join(fonts)
         playwright = stack.enter_context(sync_playwright())
         browser = playwright.chromium.launch(headless=True)
@@ -305,6 +334,7 @@ class ChromiumRenderer:
         context.route("**/*", self.serve)
         self.page = context.new_page()
         self.page.emulate_media(media="print")
+        self.language = "en"
         self.html = ""
 
     def serve(self, route):
@@ -321,7 +351,7 @@ class ChromiumRenderer:
     def render(self, markdown, figures, rect, *, two_columns=False):
         body = markdown_html(markdown, figures, rect.width)
         css_class = ' class="columns"' if two_columns else ""
-        self.html = f"""<!doctype html><html><head><meta charset="utf-8">
+        self.html = f"""<!doctype html><html lang="{escape(self.language)}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy"
  content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src data:">
 <link rel="stylesheet" href="/katex/katex.min.css"><style>{self.style}</style>

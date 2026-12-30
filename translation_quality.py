@@ -100,12 +100,49 @@ def mixed_english_prose(source, target):
     return False
 
 
+# Space-delimited word counts give false truncation alerts in these scripts.
+_SCRIPT = {
+    "zh": r"[\u3400-\u9fff\U00020000-\U0003134f]",
+    "ja": r"[\u3040-\u30ff\u3400-\u9fff\U00020000-\U0003134f]",
+    "ko": r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]",
+    "hi": r"[\u0900-\u097f]",
+    "th": r"[\u0e00-\u0e7f]",
+    "ru": r"[\u0400-\u052f]",
+    "uk": r"[\u0400-\u052f]",
+    "el": r"[\u0370-\u03ff\u1f00-\u1fff]",
+}
+
+
+def has_prose_length(value, code, minimum):
+    """Use character counts for scripts where whitespace does not delimit words."""
+    if len(value.split()) >= minimum:
+        return True
+    if code in {"zh", "ja", "th", "auto"}:
+        return len(re.findall(r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff]", value)) >= 2 * minimum
+    return False
+
+
 def language_issue(source, target, lang_in="en", lang_out="vi", *, short_labels=False):
     before, after = normalize(source), normalize(target)
     if not target.strip():
         return "empty_translation"
-    if lang_in != "en" or lang_out == "en":
+    if lang_in == lang_out:
         return None
+    if lang_in != "en":
+        # In auto mode the input may already be in the target language.
+        # Do not require it to change unless the script clearly conflicts.
+        if has_prose_length(before, lang_in, 8) and not is_code_listing(source):
+            if lang_out in _SCRIPT and not re.search(_SCRIPT[lang_out], after):
+                return "unexpected_script"
+            if lang_out == "en" and not re.search("[a-z]", after) and any(
+                    len(re.findall(pattern, before)) >= 10 for pattern in _SCRIPT.values()):
+                return "unexpected_script"
+            if lang_in != "auto" and before == after:
+                return "unchanged_prose"
+            if len(before) >= 130 and len(after) < len(before) / 12:
+                return "likely_truncated"
+        if lang_in != "auto" or lang_out == "en" or not english_prose(source):
+            return None
     if short_labels and before == after and ENGLISH_LABEL.fullmatch(source.strip(" .:")):
         return "unchanged_prose"
     if not english_prose(source):
@@ -114,12 +151,23 @@ def language_issue(source, target, lang_in="en", lang_out="vi", *, short_labels=
     if (before and before == after) or (source_prose and source_prose == target_prose):
         return "unchanged_prose"
     before_words, after_words = before.split(), after.split()
-    if len(before_words) >= 35 and len(after_words) * 5 < len(before_words):
-        return "likely_truncated"
+    if lang_out in _SCRIPT and len(source_prose) >= 8 and not re.search(_SCRIPT[lang_out], after):
+        return "unexpected_script"
+    if len(before_words) >= 35:
+        if lang_out in ("zh", "ja", "th"):
+            if sum(c.isalpha() for c in after) < len(before_words) / 3:
+                return "likely_truncated"
+        elif len(after_words) * 5 < len(before_words):
+            return "likely_truncated"
     if len(after_words) >= 12 and len(after_words) % 2 == 0:
         half = len(after_words) // 2
         if after_words[:half] == after_words[half:] and before_words[:half] != before_words[half:]:
             return "duplicated_translation"
+    if lang_out != "vi":
+        # Shared Latin words alone are weak evidence in French, Dutch or Spanish.
+        if mixed_english_prose(source_prose, target_prose):
+            return "mixed_english_prose"
+        return None
     has_vietnamese = has_vietnamese_diacritics(" ".join(target_prose))
     if len(target_prose) >= 3:
         shared = Counter(source_prose) & Counter(target_prose)
@@ -216,11 +264,22 @@ def epub_output_report(source, translated, archive_paths, mode, lang_in, lang_ou
                 continue
             tokens = [normalize(text) for text, excluded, _ in originals
                       if not excluded and (english_prose(text) if lang_in == "en" and lang_out != "en"
-                                           else len(normalize(text).split()) >= 5)]
+                                           else has_prose_length(normalize(text), lang_in, 5))]
+            if lang_in == "auto":
+                # A bilingual reader suppresses redundant copies for text
+                # already written in the target language.
+                unchanged = {normalize(t) for t, excluded, marked in outputs
+                             if not excluded and not marked and not language_issue(t, t, "auto", lang_out)}
+                if mode == "dual":
+                    paired = {normalize(t) for i, (t, _, marked) in enumerate(outputs[:-1])
+                              if not marked and outputs[i + 1][2]}
+                    unchanged.difference_update(paired)
+                tokens = [value for value in tokens if value not in unchanged]
             count = Counter(tokens)
             out_count = Counter(normalize(text) for text, excluded, _ in outputs if not excluded)
-            copied = sum(min(number, out_count[key]) for key, number in count.items())
-            output_count = sum(not excluded and len(normalize(text).split()) >= 3
+            copied = sum(min(number, out_count[key]) for key, number in count.items()
+                         if lang_in != "auto" or language_issue(key, key, lang_in, lang_out))
+            output_count = sum(not excluded and has_prose_length(normalize(text), lang_out, 3)
                                and (mode != "dual" or translated_flag)
                                for text, excluded, translated_flag in outputs)
             missing = max(0, len(tokens) - output_count,
