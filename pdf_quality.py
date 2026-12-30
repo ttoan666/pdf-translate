@@ -12,7 +12,9 @@ import pymupdf
 
 from translation_quality import english_prose, has_vietnamese_diacritics
 
-from pdf_layout_runtime import MATH_FACE, MATH_TOKEN, numbered_equations
+from pdf_layout_runtime import (CITATION, INDEXED_NAME, MATH_FACE, MATH_TOKEN, MEASUREMENT,
+                                equation_strokes, protected_equations)
+from pdf_diagnostics import paragraph_fingerprint
 
 RAW_LATEX = re.compile(
     r"""\$\$|\\[\[\]()]\s*|\\\s*(?:begin|end|tag|frac|text|operatorname|hspace|mathbb|mathrm|tilde|dot|ddot)\*?\s*\{"""
@@ -20,6 +22,7 @@ RAW_LATEX = re.compile(
     r"""|<code\b[^>]*\bclass\s*=\s*["'][^"']*\blatex\b""", re.I
 )
 MATH_RENDER_FAILURE = "[Lỗi hiển thị công thức]"
+ASSIGNMENT = re.compile(r"(?<!\w)[A-Za-zΑ-Ωα-ω][₀-₉⁰¹²³⁴-⁹0-9]{0,4}\s*[=≤≥≈≠]\s*[+−-]?\d+(?:[.,]\d+)?(?!\w)")
 
 
 @dataclass(frozen=True)
@@ -123,10 +126,11 @@ def overlap_issues(source, target, equations, gutter=None):
         for y in range(row - 2, row + 3):
             for x in range(col - 2, col + 3):
                 for other, other_ink, other_native in grid.get((y, x), ()):
-                    if g.span == other.span or (native and other_native):
+                    if ((g.span == other.span and abs(g.origin[1] - other.origin[1]) < .1)
+                            or (native and other_native)):
                         continue
                     contact = ink & other_ink
-                    min_ratio = .20 if native or other_native else .55
+                    min_ratio = .20 if native or other_native else .40
                     if contact.get_area() < min_ratio * min(area, other_ink.get_area()):
                         continue
                     code = "source_text_overlap" if native or other_native else "text_overlap"
@@ -149,10 +153,13 @@ def overlap_issues(source, target, equations, gutter=None):
     return findings
 
 
-def visible_lines(page):
-    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+def visible_lines(page, *, full=False):
+    # Default clipping silently drops a long line's tail before it can be
+    # measured or wrapped. Keep off-page characters belonging to visible rows.
+    clip = pymupdf.INFINITE_RECT() if full else None
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT, clip=clip)["blocks"]:
         for line in block.get("lines", ()):
-            if line["dir"] == (1, 0):
+            if line["dir"] == (1, 0) and (not full or page.rect.intersects(line["bbox"])):
                 yield line
 
 
@@ -190,15 +197,27 @@ def mixed_source_issues(rendered, old, new, equations):
 def inspect_page(source, rendered, originals=None, equation_regions=None, gutter=None):
     old = list(glyphs(source)) if originals is None else originals
     new = list(glyphs(rendered))
-    equations = list(numbered_equations(source)) if equation_regions is None else equation_regions
+    equations = list(protected_equations(source)) if equation_regions is None else equation_regions
     boxes = [box for _, box in equations]
     if any(abs(a - b) > 0.8 for a, b in zip(source.rect, rendered.rect, strict=True)):
         return [issue("page_geometry", rendered.rect)]
     issues = []
+    if any(g.text in "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹" for g in old):
+        scripts = Counter(w for w in INDEXED_NAME.findall(source.get_text()) if not w[-1].isascii())
+        missing = scripts - Counter(INDEXED_NAME.findall(rendered.get_text()))
+        if missing:
+            issues.append(issue("index_notation_changed", rendered.rect, severe=False, count=missing.total()))
+    src_paths, dst_paths = source.get_drawings(), rendered.get_drawings()
+    src_rules = list(equation_strokes(src_paths)) if equations else []
+    dst_rules = list(equation_strokes(dst_paths)) if src_rules else []
     for label, box in equations:
         expected = equation_signature(old, box)
-        if expected and not equation_matches(expected, equation_signature(new, box)):
-            issues.append(issue("equation_changed", box, equation=label))
+        # Fraction bars and matrix brackets may be drawn without a text glyph.
+        missing = sum(1 for rule in src_rules if box.contains(rule.tl) and box.contains(rule.br)
+                      and not any(all(abs(a - b) < .8 for a, b in zip(rule, other, strict=True))
+                                  for other in dst_rules))
+        if missing or expected and not equation_matches(expected, equation_signature(new, box)):
+            issues.append(issue("equation_changed", box, equation=label, missing_strokes=missing))
     old_invalid = Counter((g.text, g.font) for g in old if invalid(g))
     for g in (g for g in new if invalid(g)):
         key = g.text, g.font
@@ -206,7 +225,7 @@ def inspect_page(source, rendered, originals=None, equation_regions=None, gutter
             old_invalid[key] -= 1
         else:
             issues.append(issue("invalid_glyph", g.box))
-    for line in visible_lines(rendered):
+    for line in visible_lines(rendered, full=not rendered.rotation):
         box = pymupdf.Rect(line["bbox"])
         text = "".join(span["text"] for span in line["spans"])
         if MATH_TOKEN.search(text):
@@ -244,7 +263,6 @@ def inspect_page(source, rendered, originals=None, equation_regions=None, gutter
             issues.append(issue("image_displaced", rect))
     # A vector path may be split or moved into forms by the writer. An inventory
     # difference is advisory unless text collides with a protected region.
-    src_paths, dst_paths = source.get_drawings(), rendered.get_drawings()
     if src_paths and len(dst_paths) < len(src_paths) * .7:
         issues.append(issue("vector_inventory_changed", source.rect, severe=False))
     return issues
@@ -254,14 +272,34 @@ def invalid(glyph):
     return glyph.gid == 0 or glyph.text in ("\ufffd", "\ufffe", "\uffff") or unicodedata.category(glyph.text) in ("Cc", "Cs")
 
 
-def restore_region(original, page, region):
-    """Replace visible text within an isolated region with original PDF glyphs."""
+def isolated_equation(region, lines):
+    """A redaction removes whole glyphs even if only their edge is touched."""
+    for line in lines:
+        if not region.intersects(line["bbox"]):
+            continue
+        if not region.contains(line["bbox"]):
+            return False
+        for span in line["spans"]:
+            if not MATH_FACE.search(span["font"]) and re.search(r"[^\W\d_]{4,}", span["text"]):
+                return False
+    return True
+
+
+def restore_region(original, page, region, *, equation=False):
+    """Replace an isolated region and avoid painting its original strokes twice."""
     from pdf_layout import apply_text_redactions, remove_text
 
+    def clear(target):
+        if equation:
+            target.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                    graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+        else:
+            apply_text_redactions(target)
+
     remove_text(page, region)
-    apply_text_redactions(page)
+    clear(page)
     # Import text clipped to the region from a scratch copy, never the whole page's
-    # hidden text layer. The existing page's graphics and annotations stay in place.
+    # hidden text layer. Keep artwork that crosses the boundary intact.
     with pymupdf.open() as art:
         art.insert_pdf(original.parent, from_page=original.number, to_page=original.number, annots=False)
         src = art[0]
@@ -271,8 +309,8 @@ def restore_region(original, page, region):
                         pymupdf.Rect(region.x1, region.y0, src.rect.width, region.y1)):
             if not outside.is_empty:
                 remove_text(src, outside)
-        apply_text_redactions(src)
-        if not any(path["rect"].intersects(region) for path in src.get_drawings()):
+        clear(src)
+        if not any((path["rect"] + (-.5, -.5, .5, .5)).intersects(region) for path in src.get_drawings()):
             src.add_redact_annot(src.rect, fill=False, cross_out=False)
             src.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_REMOVE,
                                  graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
@@ -312,10 +350,14 @@ def paragraph_bands(page, gutter, equations):
             top = max(top, box.y1)
 
 
-def wrap_prose(text, font, width, size):
+def wrap_prose(text, font, width, size, *, keep_assignments=False):
     """Use measured advances, with no discretionary breaks inside a Latin word."""
     lines, line = [], ""
-    for word in text.split():
+    if keep_assignments:
+        for pattern in (ASSIGNMENT, MEASUREMENT):
+            text = pattern.sub(lambda m: re.sub(r"\s+", "\u00a0", m[0]), text)
+    for word in text.split(" ") if keep_assignments else text.split():
+        word = word.replace("\u00a0", " ")
         if font.text_length(word, fontsize=size) > width:
             return None
         joined = f"{line} {word}" if line else word
@@ -327,7 +369,90 @@ def wrap_prose(text, font, width, size):
     return lines + [line] if line else lines
 
 
-def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False):
+def reflow_broken_paragraphs(source, rendered, gutter, equations, fingerprints):
+    """Rewrap plain, uniformly styled blocks. Never guess whether two syllables form a word."""
+    from babeldoc.const import CACHE_FOLDER
+    from pdf_layout import apply_text_redactions, remove_text
+
+    font_path = Path(CACHE_FOLDER) / "fonts/NotoSerif-Regular.ttf"
+    if not font_path.is_file():
+        return []
+    # Clipping first can silently lose the end of a line when reconstructing
+    # a paragraph. Overflow is handled separately with its full glyph run.
+    blocks = rendered.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT, clip=pymupdf.INFINITE_RECT())["blocks"]
+    font = obstacles = source_expressions = None
+    changes = []
+    for block in blocks:
+        lines = block.get("lines", ())
+        if not 2 <= len(lines) <= 24 or any(line["dir"] != (1, 0) for line in lines):
+            continue
+        rows = ["".join(s["text"] for s in line["spans"]) for line in lines]
+        joined, spaced = "".join(rows), " ".join(rows)
+        # The renderer retains a trailing space at normal word breaks. Require
+        # a full match against the validated text before joining any letters.
+        raw = "\n".join(rows)
+        letters_touch = any(a and b and a[-1].isalpha() and b[0].isalpha() for a, b in zip(rows, rows[1:]))
+        broken = bool(fingerprints and letters_touch and paragraph_fingerprint(joined) in fingerprints
+                      and paragraph_fingerprint(spaced) not in fingerprints)
+        if not broken and (letters_touch or not (
+                re.search(r"[=≤≥≈≠]\s*\n|\n\s*[=≤≥≈≠]|[=≤≥≈≠] *\d+ +[,.;]", raw)
+                or any("\n" in m[0] for m in MEASUREMENT.finditer(raw)))):
+            continue
+        text = " ".join((joined if broken else spaced).split())
+        if re.search(r"[\[\]{}<>∑∫√\\\u200b\u00ad]", CITATION.sub("", text)) or len(text.split()) < 5:
+            continue
+        def expressions(value):
+            return Counter(re.sub(r"\s+", "", m[0]) for p in (ASSIGNMENT, MEASUREMENT) for m in p.finditer(value))
+
+        required = expressions(text)
+        if not broken or required:
+            if source_expressions is None:
+                source_expressions = expressions(source.get_text())
+            if not required or required - source_expressions:
+                continue
+        if re.search(r"[=≤≥≈≠]", ASSIGNMENT.sub("", text)):
+            continue
+        text = re.sub(r"(?<=\d) +(?=[,.;])", "", text)
+        first = lines[0]["spans"][0]
+        x, baseline = first["origin"]
+        pts = first["size"]
+        if not 7 <= pts <= 20 or any(abs(line["bbox"][0] - x) > 1 for line in lines):
+            continue
+        if any(re.sub(r"[^a-z]", "", span["font"].casefold()) != "notoserifregular"
+               or abs(span["size"] - pts) > .1 or span["color"] != first["color"]
+               or abs(span["origin"][1] - line["spans"][0]["origin"][1]) > .1
+               for line in lines for span in line["spans"]):
+            continue
+        if font is None:
+            font = pymupdf.Font(fontfile=str(font_path))
+            obstacles = [box for _, box in equations] + [link["from"] for link in rendered.get_links()]
+            for page in (source, rendered):
+                obstacles.extend(image_boxes(page))
+                obstacles.extend(d["rect"] + (-.5, -.5, .5, .5) for d in page.get_drawings())
+        if any(not font.has_glyph(ord(c), fallback=False) for c in text):
+            continue
+        box = pymupdf.Rect(block["bbox"])
+        wrapped = wrap_prose(text, font, box.width + .1, pts, keep_assignments=True)
+        if not wrapped or len(wrapped) > len(rows) + 2:
+            continue
+        step = 1.3 * pts
+        band = box | pymupdf.Rect(x, baseline - font.ascender * pts, box.x1 + .1,
+                                  baseline + step * (len(wrapped) - 1) - font.descender * pts)
+        if (not rendered.rect.contains(band) or (gutter and band.x0 < gutter < band.x1)
+                or any(ob.intersects(band) for ob in obstacles)
+                or any(b is not block and band.intersects(b["bbox"]) for b in blocks)):
+            continue
+        remove_text(rendered, box)
+        apply_text_redactions(rendered)
+        for i, row in enumerate(wrapped):
+            rendered.insert_text((x, baseline + step * i), row, fontsize=pts, fontname="dichqaserif",
+                                 fontfile=str(font_path), color=pymupdf.sRGB_to_pdf(first["color"]))
+        obstacles.append(band)
+        changes.append({"action": "rewrap_paragraph", "bbox": list(box)})
+    return changes
+
+
+def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False, equations=()):
     """Reflow an isolated plain line into a source-aligned free band."""
     from babeldoc.const import CACHE_FOLDER
     from pdf_layout import apply_text_redactions, remove_text
@@ -335,7 +460,7 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False):
     font_path = Path(CACHE_FOLDER) / "fonts/NotoSerif-Regular.ttf"
     if not font_path.is_file():
         return False
-    matches = [line for line in visible_lines(rendered)
+    matches = [line for line in visible_lines(rendered, full=True)
                if all(abs(a - b) < .1 for a, b in zip(region, line["bbox"], strict=True))]
     if len(matches) != 1:
         return False
@@ -354,10 +479,13 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False):
     if not neighbors:
         return False
     right = min(right_edge, max(box.x1 for box in neighbors) + 2)
-    obstacles = [pymupdf.Rect(line["bbox"]) for line in visible_lines(rendered)
+    obstacles = [pymupdf.Rect(line["bbox"]) for line in visible_lines(rendered, full=True)
                  if any(abs(x - y) > .1 for x, y in zip(line["bbox"], region, strict=True))]
     obstacles += image_boxes(source) + image_boxes(rendered)
-    obstacles += [pymupdf.Rect(path["rect"]) for path in source.get_drawings()]
+    obstacles.extend(box for _, box in equations)
+    for page in (source, rendered):
+        obstacles.extend(path["rect"] + (-.5, -.5, .5, .5) for path in page.get_drawings())
+    obstacles.extend(link["from"] for link in rendered.get_links())
     if any(box.intersects(region) for box in obstacles):
         return False
     bottom = min([source.rect.y1 - 6, region.y1 + spans[0]["size"] * 2] +
@@ -381,6 +509,10 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False):
         lines = wrap_prose(text, font, right - region.x0, pts)
         if not lines or baseline + (len(lines) - 1) * pts * leading - font.descender * pts > bottom:
             continue
+        band = pymupdf.Rect(region.x0, baseline - font.ascender * pts, right,
+                            baseline + (len(lines) - 1) * pts * leading - font.descender * pts)
+        if not rendered.rect.contains(band) or any(box.intersects(band) for box in obstacles):
+            continue
         remove_text(rendered, region)
         apply_text_redactions(rendered)
         for index, line in enumerate(lines):
@@ -389,6 +521,65 @@ def rewrap_overflow(source, rendered, region, gutter, *, enlarge=False):
                                  color=pymupdf.sRGB_to_pdf(spans[0]["color"]))
         return True
     return False
+
+
+def separate_prose_lines(source, rendered, collision, gutter, equations):
+    """Move the lower lines of a compact overlap only if the whole band is clear."""
+    from babeldoc.const import CACHE_FOLDER
+    from pdf_layout import apply_text_redactions, remove_text
+
+    path = Path(CACHE_FOLDER) / "fonts/NotoSerif-Regular.ttf"
+    if not path.is_file():
+        return False
+    lines = list(visible_lines(rendered, full=True))
+    group = [line for line in lines if collision.intersects(line["bbox"])]
+    if not 2 <= len(group) <= 5:
+        return False
+    group.sort(key=lambda line: line["spans"][0]["origin"][1])
+    font = pymupdf.Font(fontfile=str(path))
+    first = group[0]["spans"][0]
+    size = first["size"]
+    if size < 7 or size > 20:
+        return False
+    band = pymupdf.Rect()
+    previous, baseline = None, first["origin"][1]
+    placements = []
+    for line in group:
+        spans = line["spans"]
+        x, y = spans[0]["origin"]
+        text = "".join(span["text"] for span in spans)
+        if (len(text.split()) < 2 or re.search(r"[\[\]{}<>∑∫√=]", text)
+                or any(not font.has_glyph(ord(c), fallback=False) for c in text if not c.isspace())
+                or any(re.sub(r"[^a-z]", "", s["font"].casefold()) != "notoserifregular"
+                       or abs(s["size"] - size) > .1 or abs(s["origin"][1] - y) > .1
+                       or s["color"] != first["color"] for s in spans)):
+            return False
+        # Identical baselines have ambiguous reading order (often shadow text).
+        if previous is not None:
+            if y - previous < .5:
+                return False
+            baseline = max(y, baseline + size * 1.30)
+        previous = y
+        width = font.text_length(text, fontsize=size)
+        band |= pymupdf.Rect(line["bbox"])
+        band |= pymupdf.Rect(x, baseline - font.ascender * size, x + width, baseline - font.descender * size)
+        placements.append(((x, baseline), text))
+    if not rendered.rect.contains(band) or (gutter and band.x0 < gutter < band.x1):
+        return False
+    obstacles = [pymupdf.Rect(line["bbox"]) for line in lines if line not in group]
+    obstacles.extend(box for _, box in equations)
+    for page in (source, rendered):
+        obstacles.extend(image_boxes(page))
+        obstacles.extend(path["rect"] + (-.5, -.5, .5, .5) for path in page.get_drawings())
+    obstacles.extend(link["from"] for link in rendered.get_links())
+    if any(box.intersects(band) for box in obstacles):
+        return False
+    remove_text(rendered, band)
+    apply_text_redactions(rendered)
+    for point, text in placements:
+        rendered.insert_text(point, text, fontname="dichqaserif", fontfile=str(path),
+                             fontsize=size, color=pymupdf.sRGB_to_pdf(first["color"]))
+    return True
 
 
 def rendered_math_issues(page):
@@ -429,7 +620,7 @@ def inspect_reflow(source, rendered, *, compare_prose=False):
     elif rendered.rect.height > source.rect.height + .8:
         findings.append(issue("reflow_extended_page", rendered.rect, severe=False,
                               original_height=round(source.rect.height, 2)))
-    rendered_lines = list(visible_lines(rendered))
+    rendered_lines = list(visible_lines(rendered, full=not rendered.rotation))
     for line in rendered_lines:
         box = pymupdf.Rect(line["bbox"])
         if box.get_area() - (box & rendered.rect).get_area() > 4:
@@ -457,7 +648,7 @@ def inspect_reflow(source, rendered, *, compare_prose=False):
 
 
 def quality_gate(original, translated, destination, *, stop=None, source_retained=(), compare_prose=False,
-                 reflow=False):
+                 reflow=False, fingerprints=()):
     """Return per-page evidence. Re-validate isolated regions, then use a clean source page."""
     report = []
     with pymupdf.open(original) as src, pymupdf.open(translated) as dst:
@@ -476,32 +667,43 @@ def quality_gate(original, translated, destination, *, stop=None, source_retaine
                                "after": findings, "before_source_fallback": [], "actions": []})
                 continue
             originals = list(glyphs(source))
-            equations = list(numbered_equations(source))
+            equations = list(protected_equations(source))
             gutter = columns(source)
             before = inspect_page(source, rendered, originals, equations, gutter)
             active = before
             actions = []
             if not source.rotation and not rendered.rotation and index not in source_retained:
                 repaired_regions = []
+                target_lines = list(visible_lines(rendered, full=True)) if equations else []
                 for finding in before:
                     rect = pymupdf.Rect(finding["bbox"])
-                    if finding["code"] == "equation_changed" and not any(r.intersects(rect) for r in repaired_regions):
-                        restore_region(source, rendered, rect + (-.3, -.3, .3, .3))
+                    region = rect + (-.3, -.3, .3, .3)
+                    if (finding["code"] == "equation_changed"
+                            and not any(r.intersects(region) for r in repaired_regions)
+                            and isolated_equation(region, target_lines)):
+                        restore_region(source, rendered, region, equation=True)
                         repaired_regions.append(rect)
                         actions.append({"action": "restore_equation", "bbox": finding["bbox"]})
-                if repaired_regions:
+                actions.extend(reflow_broken_paragraphs(source, rendered, gutter, equations, fingerprints))
+                if actions:
                     active = inspect_page(source, rendered, originals, equations, gutter)
                 tried_rewrap = set()
                 for _ in range(6):
                     repaired = False
                     for finding in active:
                         key = (finding["code"], tuple(finding["bbox"]))
-                        if key in tried_rewrap or finding["code"] not in ("text_overflow", "column_crossing", "small_font"):
+                        if key in tried_rewrap or finding["code"] not in (
+                                "text_overflow", "column_crossing", "small_font", "text_overlap"):
                             continue
                         tried_rewrap.add(key)
-                        if rewrap_overflow(source, rendered, pymupdf.Rect(finding["bbox"]), gutter,
-                                           enlarge=finding["code"] == "small_font"):
-                            actions.append({"action": "rewrap_prose", "bbox": finding["bbox"]})
+                        rect = pymupdf.Rect(finding["bbox"])
+                        overlap = finding["code"] == "text_overlap"
+                        fixed = (separate_prose_lines(source, rendered, rect, gutter, equations) if overlap else
+                                 rewrap_overflow(source, rendered, rect, gutter, equations=equations,
+                                                 enlarge=finding["code"] == "small_font"))
+                        if fixed:
+                            actions.append({"action": "separate_lines" if overlap else "rewrap_prose",
+                                            "bbox": finding["bbox"]})
                             active = inspect_page(source, rendered, originals, equations, gutter)
                             repaired = True
                             break

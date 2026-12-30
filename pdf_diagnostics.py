@@ -64,6 +64,13 @@ def dump_geometry(pdf, destination, include_glyphs=False):
             append_record(destination, {"page": page.number + 1, **data})
 
 
+def paragraph_fingerprint(text):
+    """Retain exact word boundaries, without retaining the words in QA logs."""
+    from hashlib import sha256
+
+    return sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+
+
 def segment_result(status, segment_id, source, target):
     from hashlib import sha256
     from translation_quality import normalize
@@ -71,5 +78,6 @@ def segment_result(status, segment_id, source, target):
     digest = sha256(normalize(source).encode()).hexdigest()
     append_record(os.getenv("DICH_PDF_SUMMARY"), {
         "kind": "result", "status": status, "segment_id": segment_id, "source_sha256": digest,
+        **({"target_fingerprint": paragraph_fingerprint(target)} if target and status == "translated" else {}),
     })
     trace("paragraph_result", status=status, segment_id=segment_id, source=source, target=target)

@@ -55,7 +55,11 @@ pre,code { white-space:pre-wrap }
 figure { text-align:center; margin:.35em 0; break-inside:avoid; }
 figcaption { margin-top:.25em; font-size:.92em; text-align:center; }
 img { max-width:100%; object-fit:contain; }
-.display-math { margin:var(--math-space) 0; break-inside:avoid; }
+.display-math { margin:var(--math-space) 0; break-inside:avoid; text-indent:0; }
+.display-math.wide { column-span:all; }
+.display-math.wrap .katex-display > .katex { white-space:normal; }
+.display-math.wrap .katex-display > .katex > .katex-html { padding-inline:var(--tag-space); }
+.display-math.wrap :is(.katex-tag,.tag) { bottom:0; }
 .katex-display { margin:0; }
 .katex { font-size:1.06em; }
 .math-error { color:#8a2626; }
@@ -67,11 +71,15 @@ TYPESET = r"""
 failure => {
     let issues = 0;
     for (const node of document.querySelectorAll('.math-source')) {
-        renderMathInElement(node, {
-            delimiters: [{left:'$$', right:'$$', display:true}, {left:'$', right:'$', display:false}],
-            output:'html', trust:false, throwOnError:true, strict:'ignore', errorCallback:() => {},
-        });
-        if (node.querySelector('.katex-error') || !node.querySelector('.katex')) {
+        const displayMode = node.classList.contains('display-math');
+        const n = displayMode ? 2 : 1;
+        try {
+            // The Markdown tokenizer already isolated a single expression.
+            katex.render(node.textContent.slice(n, -n), node, {
+                displayMode, output:'html', trust:false, throwOnError:true, strict:'ignore',
+                maxSize: 20, maxExpand: 1000,
+            });
+        } catch {
             issues++;
             node.textContent = failure;
             node.classList.add('math-error');
@@ -83,18 +91,62 @@ failure => {
 
 FIT_MATH = """
 () => {
-    for (const block of document.querySelectorAll('.display-math')) {
+    // Measure the actual KaTeX atoms. The enclosing display is a full-width
+    // block even when its contents already run into the adjacent column.
+    const main = document.querySelector('main');
+    const blocks = [...main.querySelectorAll('.math-source:not(.math-error)')];
+    for (const block of blocks) {
+        block.classList.remove('wide', 'wrap');
+        block.querySelector('.katex').style.removeProperty('font-size');
+    }
+    let failures = 0;
+    const bounds = root => [...root.querySelectorAll(':scope > .katex-html > :is(.katex-base,.base)')]
+        .map(el => el.getBoundingClientRect());
+    for (const block of blocks) {
         const display = block.querySelector('.katex-display > .katex');
-        if (!display) continue;
-        display.style.removeProperty('font-size');
-        const parts = Array.from(display.querySelectorAll(':scope > .katex-html > :is(.katex-base, .base)'));
-        const tag = display.querySelector('.katex-tag, .tag');
-        const available = block.clientWidth - (tag ? 2 * tag.offsetWidth + 6 : 0);
-        const natural = parts.reduce((width, part) => width + part.getBoundingClientRect().width, 0);
-        if (natural > available && available > 0) {
-            display.style.fontSize = (1.06 * Math.max(.72, available / natural)) + 'em';
+        const root = display || block.querySelector('.katex');
+        const tag = root.querySelector(':scope > .katex-html > :is(.katex-tag,.tag)');
+        const reserve = () => tag ? tag.getBoundingClientRect().width + 5 : 0;
+        const parts = bounds(root);
+        const natural = parts.reduce((sum, part) => sum + part.width, 0);
+        const biggest = Math.max(0, ...parts.map(part => part.width));
+        if (!display) {
+            // Inline math wraps between KaTeX atoms. A matrix or fraction
+            // is one indivisible atom and must fit the paragraph or cell.
+            const parent = block.closest('p,td,th,li,h1,h2,h3,h4,h5,h6,figcaption') || main;
+            const css = getComputedStyle(parent);
+            const width = parent.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - 2;
+            if (biggest > width) {
+                const scale = width / biggest;
+                if (scale < .70) failures++;
+                else root.style.fontSize = (1.06 * scale) + 'em';
+            }
+            continue;
+        }
+        if (natural + 2 * reserve() > block.clientWidth * 1.12 &&
+                main.classList.contains('columns') && block.parentElement === main) {
+            block.classList.add('wide');
+        }
+        const width = block.getBoundingClientRect().width - 3;
+        const wrap = natural * .84 + 2 * reserve() > width && parts.length > 1;
+        if (wrap) block.classList.add('wrap');
+        const needed = wrap ? biggest : natural;
+        let scale = Math.min(1, (width - 2 * reserve()) / Math.max(needed, 1));
+        // Rounding and font hinting can change advances after resizing.
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (scale < .70) { failures++; break; }
+            if (scale < 1) display.style.fontSize = (1.06 * scale) + 'em';
+            const gap = reserve();
+            if (wrap) block.style.setProperty('--tag-space', gap + 'px');
+            const box = block.getBoundingClientRect();
+            const fits = bounds(root).every(r => r.left >= box.left + gap - .5 &&
+                                                  r.right <= box.right - gap + .5);
+            if (fits && display.scrollWidth <= display.clientWidth + 1) break;
+            if (attempt === 2) failures++;
+            scale *= .975;
         }
     }
+    return failures;
 }
 """
 
@@ -196,6 +248,10 @@ def markdown_html(markdown, figures, page_width=None):
     def expand(match):
         fragment = fragments.get(match[0])
         if fragment is None:
+            # An inline expression can be the entire paragraph. The outer
+            # match consumes the marker, so expand it here and retain the p.
+            if match[0].startswith("<p>") and match[0][3:-4] in fragments:
+                return "<p>" + fragments[match[0][3:-4]] + "</p>"
             return match[0]
         return replacements.sub(lambda part: fragments.get(part[0], part[0]), fragment)
 
@@ -213,9 +269,13 @@ def layout_presets(rect, two_columns):
     )
 
 
+class PageLayoutError(ValueError):
+    """The print engine could not keep one source page on one sheet."""
+
+
 class ChromiumRenderer:
     def __init__(self, stack, font_dir):
-        files = ("katex.min.css", "katex.min.js", "contrib/auto-render.min.js")
+        files = ("katex.min.css", "katex.min.js")
         self.assets = {f"/katex/{file}": ASSETS / file for file in files}
         if any(not path.is_file() for path in self.assets.values()) or not any((ASSETS / "fonts").glob("*.woff2")):
             raise ValueError("Offline KaTeX assets missing. Run cai_dat_macos.sh.")
@@ -257,10 +317,12 @@ class ChromiumRenderer:
 <meta http-equiv="Content-Security-Policy"
  content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src data:">
 <link rel="stylesheet" href="/katex/katex.min.css"><style>{self.style}</style>
-<script defer src="/katex/katex.min.js"></script><script defer src="/katex/contrib/auto-render.min.js"></script>
+<script defer src="/katex/katex.min.js"></script>
 </head><body><main{css_class}>{body}</main></body></html>"""
         self.page.goto(ORIGIN, wait_until="load")
         math_errors = self.page.evaluate(TYPESET, MATH_RENDER_FAILURE)
+        expected = sum(m.lastgroup == "math" for m in TOKENS.finditer(normalize_math_delimiters(markdown)))
+        math_errors += abs(expected - self.page.locator(".math-source").count())
         self.page.evaluate("document.fonts.ready.then(() => true)")
         for size, leading, space, math_space, mx, my in layout_presets(rect, two_columns):
             chosen_my = my
@@ -273,9 +335,9 @@ class ChromiumRenderer:
                 document.querySelectorAll('img').forEach(img => img.style.maxHeight = maxImage + 'pt');
             }""", [rect.width, mx, my, size, leading, space, math_space, rect.height * .62])
             self.page.evaluate("document.fonts.ready.then(() => true)")
-            self.page.evaluate(FIT_MATH)
+            fit_errors = self.page.evaluate(FIT_MATH)
             height = self.page.locator("main").evaluate("(main) => main.getBoundingClientRect().height * .75")
-            if height <= available_height - 1:
+            if not fit_errors and height <= available_height - 1:
                 break
 
         page_height = rect.height if height <= (rect.height - chosen_my * 2) - 1 else ceil(height + chosen_my * 2 + 2)
@@ -284,5 +346,5 @@ class ChromiumRenderer:
                                       print_background=True, tagged=False)
             with pymupdf.open(stream=candidate, filetype="pdf") as rendered:
                 if len(rendered) == 1:
-                    return candidate, math_errors
-        raise ValueError("Chromium could not place the translated content on one PDF page")
+                    return candidate, math_errors + fit_errors
+        raise PageLayoutError("Chromium could not place the translated content on one PDF page")

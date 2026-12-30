@@ -377,6 +377,8 @@ struct PDFJob: Codable, Identifiable {
     var bookDir: String?
     var primaryFile: String?
     var publishedFiles: [String]?
+    var reviewPages: [Int]?
+    var retainedPages: [Int]?
     var provider = ""
     var result: String?
     var phase: JobPhase?
@@ -447,7 +449,7 @@ struct PDFJob: Codable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, path, mode, pdfEngine, kind, done, total, chaptersDone, chaptersTotal
         case progressFraction, segmentDone, segmentTotal, chapters
-        case bookDir, primaryFile, publishedFiles, provider, result, phase, lastError
+        case bookDir, primaryFile, publishedFiles, provider, result, phase, lastError, reviewPages, retainedPages
         case langIn, langOut, pageRangeSpec, selectedChapterIndices, skippedChapterIds, totalSourcePages
     }
 
@@ -477,6 +479,8 @@ struct PDFJob: Codable, Identifiable {
         bookDir = try? c.decodeIfPresent(String.self, forKey: .bookDir)
         primaryFile = try? c.decodeIfPresent(String.self, forKey: .primaryFile)
         publishedFiles = try? c.decodeIfPresent([String].self, forKey: .publishedFiles)
+        reviewPages = try? c.decodeIfPresent([Int].self, forKey: .reviewPages)
+        retainedPages = try? c.decodeIfPresent([Int].self, forKey: .retainedPages)
         provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? ""
         result = try? c.decodeIfPresent(String.self, forKey: .result)
         let rawPhase = try? c.decodeIfPresent(String.self, forKey: .phase)
@@ -519,6 +523,8 @@ struct WorkerEvent: Decodable {
     var book_dir: String?
     var primary_file: String?
     var merged_files: [String]?
+    var pages_to_review: [Int]?
+    var source_retained_pages: [Int]?
     var chapters: [ChapterProgress]?
     var chapter: ChapterProgress?
     var duration_seconds: Double?
@@ -1204,6 +1210,8 @@ final class Controller: ObservableObject {
             jobs[index].bookDir = nil
             jobs[index].primaryFile = nil
             jobs[index].publishedFiles = nil
+            jobs[index].reviewPages = nil
+            jobs[index].retainedPages = nil
             jobs[index].kind = nil
             jobs[index].phase = .queued
             jobs[index].done = 0
@@ -1857,6 +1865,8 @@ final class Controller: ObservableObject {
             jobs[index].lastError = nil
             if let primary = terminal.primary_file { jobs[index].primaryFile = primary }
             jobs[index].publishedFiles = terminal.merged_files
+            jobs[index].reviewPages = terminal.pages_to_review
+            jobs[index].retainedPages = terminal.source_retained_pages
             expandedJobs.remove(job)
             saveQueue()
             if !stoppingQueue && jobs.contains(where: pendingInRun) { next(); return }
@@ -2309,7 +2319,11 @@ struct MainView: View {
         let isRunning = controller.current == job.id
         let isDone = job.result != nil
         let isPreview = job.kind == .preview
-        if isDone {
+        if isDone, let pages = job.reviewPages, !pages.isEmpty {
+            Label("Kiểm tra \(pages.count) trang", systemImage: "exclamationmark.triangle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+        } else if isDone {
             let text = isPreview ? "Bản thử · Đã xuất" : "Hoàn tất"
             Text(text)
                 .font(.caption.weight(.semibold))
@@ -2364,6 +2378,18 @@ struct MainView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 6)
+            }
+
+            if isDone, let pages = job.reviewPages, !pages.isEmpty {
+                let retained = job.retainedPages ?? []
+                let summary = retained.isEmpty
+                    ? "Cần đối chiếu trang gốc \(pages.map(String.init).joined(separator: ", "))."
+                    : "Giữ một phần hoặc toàn bộ bản gốc ở trang \(retained.map(String.init).joined(separator: ", "))."
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help("Các trang cần đối chiếu trong PDF gốc gồm \(pages.map(String.init).joined(separator: ", ")).")
             }
 
             HStack(spacing: 8) {

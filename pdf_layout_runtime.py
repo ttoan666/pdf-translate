@@ -1,5 +1,6 @@
 """Geometry hints for the BabelDOC 0.7.1 Python-to-Rust layout callback."""
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 import re
@@ -7,15 +8,46 @@ import unicodedata
 
 import pymupdf
 
-MATH_FACE = re.compile(r"(?:CMMI|CMSY|CMEX|(?:MSAM|MSBM)|CambriaMath|STIX.*Math)", re.I)
+MATH_FACE = re.compile(r"(?:CMMI|CMSY|CMEX|MSAM|MSBM|Cambria[- ]?Math|STIX.*Math|"
+                       r"LatinModernMath|LMMath|XITSMath|AsanaMath|TeXGyre\w+Math)", re.I)
 DISPLAY_FACE = re.compile(r"(?:CMR\d|CMTI\d|CMBX\d|ComputerModern)", re.I)
-EQUATION_NUMBER = re.compile(r"\(\d{1,4}[a-z]?\)")
+EQUATION_NUMBER = re.compile(r"\(\d{1,4}(?:\.\d{1,3})?[a-z]?\)")
 PROSE = re.compile(r"\b[^\W\d_]{2,}\b", re.UNICODE)
 ACCENT = re.compile(r"[ˆ˙^˜¯¨˘]+")
 LIST = re.compile(r"^\s*(?:(\d{1,3})[.)]|([-•]))\s+\S")
 MATH_TOKEN = re.compile(r"ZXM[0-9A-Z]{3}Q")
 CITATION = re.compile(r"\[\d+(?:\s*[,–-]\s*\d+)*\]")
 COMPOUND_ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]+(?:[-–/][A-Z][A-Z0-9]+)+\b")
+INDEXED_NAME = re.compile(r"(?<![\w{])[A-Za-zΑ-Ωα-ω](?:[0-9]{1,4}|[₀-₉]{1,4}|[⁰¹²³⁴-⁹]{1,4})(?![\w}])")
+QUANTITY = r"(?:[+−±-][ \t]*)?\d+(?:[.,]\d+)*(?:[eE][+\-−]?\d+)?"
+NUMBER = re.compile(QUANTITY + r"(?:[ \t]*%)?")
+UNIT = (r"(?:°[CF]|dB|rpm|rad|[pnuµμmckMGT]?(?:Hz|Pa|Wh|Ah|mol|[mgsLNWVAKJΩFH])|h)"
+        r"(?:\^[23]|[²³])?")
+MEASUREMENT = re.compile(rf"(?<!\w)({QUANTITY})\s*({UNIT}(?:\s*[/·]\s*{UNIT}){{0,2}})(?!\w)")
+
+
+def normalized_number(value):
+    return re.sub(r"\s+", "", value).replace("−", "-").replace(",", ".").lower()
+
+
+def numeric_values(text):
+    return Counter(map(normalized_number, NUMBER.findall(text)))
+
+
+def measurements(text):
+    return Counter((normalized_number(n), re.sub(r"\s+", "", unit).replace("µ", "μ"))
+                   for n, unit in MEASUREMENT.findall(text))
+
+
+def script_spellings(texts):
+    """Recover only unambiguous spellings lost to compatibility normalization."""
+    names = {}
+    for text in texts:
+        for word in INDEXED_NAME.findall(text):
+            key = unicodedata.normalize("NFKC", word)
+            if names.setdefault(key, word) != word:
+                names[key] = None  # e.g. x₂, x² and x2 may all mean different things
+    return {k: v for k, v in names.items() if v and v != k}
 
 
 def figure_boxes(page):
@@ -95,21 +127,48 @@ def numbered_equations(page):
     lines = list(line_rows(page))
     math = []
     numbers = []
+    prose = []
     for line in lines:
         spans = [span for span in line["spans"] if span["text"].strip()]
-        rect = pymupdf.Rect(line["bbox"])
-        label = "".join(span["text"] for span in spans)
-        if EQUATION_NUMBER.fullmatch(label) and rect.width < 42:
-            numbers.append((rect, label))
-        elif spans and all(MATH_FACE.search(s["font"]) or DISPLAY_FACE.search(s["font"])
-                           for s in spans):
+        if not spans:
+            continue
+        # The PDF extractor sometimes puts the number in the last span of
+        # the equation itself. Do not split a prose reference ending in (n).
+        label = spans[-1]["text"].strip()
+        if EQUATION_NUMBER.fullmatch(label) and (len(spans) == 1 or
+                any(MATH_FACE.search(s["font"]) for s in spans[:-1]) and
+                all(MATH_FACE.search(s["font"]) or DISPLAY_FACE.search(s["font"]) for s in spans[:-1])):
+            numbers.append((pymupdf.Rect(spans.pop()["bbox"]), label))
+            if not spans:
+                continue
+        rect = pymupdf.Rect(spans[0]["bbox"])
+        for span in spans[1:]:
+            rect |= pymupdf.Rect(span["bbox"])
+        words = [s for s in spans if not (MATH_FACE.search(s["font"]) or DISPLAY_FACE.search(s["font"]))]
+        if not words or (len(words) == 1 and re.fullmatch(r"s\.t\.|\([A-Z]+(?:-[A-Z]+)*\)", words[0]["text"])) or (
+                         any(MATH_FACE.search(s["font"]) for s in spans)
+                         and all(s["text"].strip() in ("and", "or", "if", ",", ".") for s in words)):
             math.append(rect)
+        else:
+            prose.extend(s for s in words if PROSE.search(s["text"]))
     for number, label in numbers:
         # Limit search to the width of the column ending at this number.
         neighbor = [box.x1 for box, _ in numbers if box.x1 < number.x0 - 48]
+        # On pages with equation numbers only on the right, text in the
+        # opposite column still establishes a boundary.
+        neighbor.extend(s["bbox"][2] for s in prose if s["bbox"][2] < number.x0 - 48
+                        and number.y0 - 2 < s["origin"][1] < number.y1 + 2)
         left = max(neighbor, default=page.rect.x0)
+        # A long equation may end flush right, with its label on the next
+        # baseline. Bound expansion at prose so a nearby inline subscript
+        # cannot pull the region up into the preceding paragraph.
+        above = max((s["origin"][1] for s in prose if left < s["bbox"][2] and s["bbox"][0] < number.x1
+                     and s["origin"][1] < number.y0), default=page.rect.y0)
+        below = min((s["bbox"][1] for s in prose if left < s["bbox"][2] and s["bbox"][0] < number.x1
+                     and s["bbox"][1] >= number.y1), default=page.rect.y1)
         candidates = [box for box in math if left + 3 < box.x0 < number.x0
-                      and box.x1 <= number.x0 + 3 and abs(box.y0 - number.y0) < 58]
+                      and box.x1 <= number.x1 + 1 and abs(box.y0 - number.y0) < 58
+                      and box.y0 >= above - 1 and box.y1 <= below + 1]
         chosen = [box for box in candidates if box.y1 > number.y0 - 2 and box.y0 < number.y1 + 2]
         if not chosen:
             continue
@@ -120,18 +179,148 @@ def numbered_equations(page):
             before = tuple(region)
             for box in candidates:
                 if (box.y0 < region.y1 + 3.5 and box.y1 > region.y0 - 3.5
-                        and box.x0 < region.x1 + 3 and box.x1 > region.x0 - 3):
+                        and box.x0 < region.x1 + 7 and box.x1 > region.x0 - 7):
                     region |= box
             if tuple(region) == before:
                 break
         # Reject candidates intersecting a non-mathematical line by its baseline.
-        for line in lines:
-            if any(PROSE.search(s["text"]) and not (MATH_FACE.search(s["font"]) or DISPLAY_FACE.search(s["font"]))
-                   and region.x0 < s["bbox"][2] and s["bbox"][0] < region.x1
-                   and region.y0 + 1 < s["origin"][1] < region.y1 - 1 for s in line["spans"]):
-                break
+        region |= number
+        if not any(region.x0 < s["bbox"][2] and s["bbox"][0] < region.x1
+                   and region.y0 + 1 < s["origin"][1] < region.y1 - 1 for s in prose):
+            yield label, region
+
+
+def detached_label(line, lines, labels, box, baseline, gap):
+    """Pair an isolated display with a separate label only across clear space."""
+    options = []
+    for other, number, label in labels:
+        dy = other["spans"][0]["origin"][1] - baseline
+        # An ordinary argument in f (2) stays close to the function.
+        beside = abs(dy) < gap / 4 and number.x0 >= box.x1 + gap
+        below = (gap / 2 < dy <= gap and box.width >= 5 * gap
+                 and abs(number.x1 - box.x1) <= 2 * gap)
+        if not (beside or below):
+            continue
+        band = box | number
+        # Avoid swallowing the next column, a list item or a second expression.
+        if any(row is not line and row is not other and
+               band.x0 < row["bbox"][2] and row["bbox"][0] < band.x1 + gap and
+               any(band.y0 + 1 < span["origin"][1] < band.y1 - 1 and span["text"].strip()
+                   for span in row["spans"]) for row in lines):
+            continue
+        options.append((label, band))
+    return options[0] if len(options) == 1 else ("", box)
+
+
+def equation_strokes(drawings):
+    """Thin line segments and filled rules, including zero-area PDF paths."""
+    for path in drawings:
+        for item in path["items"]:
+            if item[0] == "l":
+                box = pymupdf.Rect(item[1], item[2]).normalize()
+            elif item[0] == "re":
+                box = item[1]
+            else:
+                continue
+            if min(box.width, box.height) <= 1.6 and max(box.width, box.height) >= 3:
+                yield box
+
+
+def stacked_display(number, labels, rows, strokes):
+    """Recognize ordinary-font fractions, bracketed matrices and aligned systems."""
+    mid = (number.y0 + number.y1) / 2
+    height = number.height
+    left = max((b.x1 for _, b, _ in labels if b.x1 < number.x0 and
+                b.y0 - height < mid < b.y1 + height), default=0)
+    pieces, blocked = [], []
+    for rect, text in rows:
+        if (rect.x1 <= left or rect.x0 >= number.x1 + height or rect == number or
+                abs((rect.y0 + rect.y1) / 2 - mid) > 1.4 * height):
+            continue
+        if (left <= rect.x0 and rect.x1 < number.x0 - 1 and len(text) < 140
+                and not re.search(r"[^\W\d_]{3,}|[:;{}<>]|==", text)
+                and not EQUATION_NUMBER.fullmatch(text)):
+            pieces.append((rect, text))
         else:
-            yield label, region | number
+            blocked.append(rect)
+    operators = [b for b, t in pieces if re.search(r"[=≤≥≈≠]", t)]
+    if not operators or len(pieces) < 2:
+        return
+    # Both sides of the label's centre need actual operands, not an
+    # inline expression with an adjacent page or list number.
+    centres = [(b.y0 + b.y1) / 2 for b, t in pieces if any(c.isalnum() for c in t)]
+    if not centres or min(centres) > mid - height * .27 or max(centres) < mid + height * .27:
+        return
+    region = pymupdf.Rect(number)
+    for box, _ in pieces:
+        region |= box
+    nearby = region + (-height, -height * .4, 0, height * .4)
+    rules = [r for r in strokes if nearby.contains(r.tl) and nearby.contains(r.br) and
+             (r.height >= height or r.width >= height * .65 and abs(r.y0 - mid) < height * .4)]
+    aligned = any(abs(a.x0 - b.x0) < height and abs(a.y0 - b.y0) > height * .6
+                  for a in operators for b in operators)
+    if not (rules or aligned):
+        return
+    for r in rules:
+        region |= r + (-1, -1, 1, 1)
+    if not any(region.intersects(b) for b in blocked):
+        return region
+
+
+def protected_equations(page):
+    """Include isolated formula rows in ordinary text fonts, such as lecture notes."""
+    numbered = list(numbered_equations(page))
+    yield from numbered
+    lines = list(line_rows(page))
+    labels, rows = [], []
+    for line in lines:
+        text = "".join(s["text"] for s in line["spans"]).strip()
+        rect = pymupdf.Rect(line["bbox"])
+        rows.append((rect, text))
+        if EQUATION_NUMBER.fullmatch(text):
+            if not any(rect.intersects(other) for _, other in numbered):
+                labels.append((line, rect, text))
+    if labels:
+        strokes = list(equation_strokes(page.get_drawings()))
+        for _, number, text in labels:
+            region = stacked_display(number, labels, rows, strokes)
+            if (region and page.rect.contains(region) and
+                    not any(region.intersects(other) for _, other in numbered)):
+                numbered.append((text, region))
+                yield text, region
+        labels = [row for row in labels if not any(row[1].intersects(box) for _, box in numbered)]
+    for line in lines:
+        spans = line["spans"]
+        text = "".join(span["text"] for span in spans).strip()
+        if not 3 <= len(text) <= 150 or not re.search(r"[=≤≥≈≠∑∫]", text):
+            continue
+        if any(MATH_FACE.search(span["font"]) for span in spans):
+            # Partial math rows in a TeX document can be parts of a matrix.
+            continue
+        words = re.findall(r"[^\W\d_]{3,}", text)
+        if (any(word not in {"sin", "cos", "tan", "log", "exp", "lim", "max", "min", "sqrt"} for word in words)
+                or not re.search(r"[^\W\d_]", text)
+                or re.search(r"[:;{}<>]|==|://", text)):
+            continue
+        box = pymupdf.Rect(line["bbox"])
+        if any(box.intersects(other) for _, other in numbered):
+            continue
+        # An inline expression can be extracted as its own "line". If a
+        # neighbouring run shares that baseline, let the inline path handle it.
+        baseline = spans[0]["origin"][1]
+        gap = max(4, spans[0]["size"] * 1.5)
+        if any(other is not line and other["bbox"][0] < box.x1 + gap
+               and other["bbox"][2] > box.x0 - gap
+               and any(abs(s["origin"][1] - baseline) < gap / 3 and s["text"].strip()
+                       for s in other["spans"]) for other in lines):
+            continue
+        # In an ordinary font, f(2) and even f (2) may just be evaluations.
+        # Require visual separation before interpreting a suffix as a label.
+        label = re.search(r"(?<=\s\s)" + EQUATION_NUMBER.pattern + r"$", text)
+        if label:
+            yield label[0], box
+        else:
+            yield detached_label(line, lines, labels, box, baseline, gap)
 
 
 def formula_token(index):
@@ -164,6 +353,31 @@ def list_item_boxes(lines) -> Iterable[pymupdf.Rect]:
 
 def native_box(rect, label):
     return tuple((64, float(value)) for value in rect), 1.0, label
+
+
+def intact_prose_boxes(page, boxes):
+    """Discard a duplicate detection only when its edge actually cuts a word."""
+    prose = [(i, pymupdf.Rect([v for _, v in coords]))
+             for i, (coords, _, label) in enumerate(boxes) if label == "plain text"]
+    discarded = set()
+    words = None
+    for index, small in prose:
+        for _, large in prose:
+            if (large.width < small.width + 4 or small.is_empty
+                    or abs(small.y0 - large.y0) > 2 or abs(small.y1 - large.y1) > 2
+                    or (small & large).get_area() < .9 * small.get_area()):
+                continue
+            if words is None:
+                words = page.get_text("words")
+            # Distinct columns, list markers and captions can also have
+            # nested detections. Keep them unless a prose word spans the cut.
+            if any(small.y0 < (top + bottom) / 2 < small.y1 and word.isalpha()
+                   and large.x0 - 1 <= left and right <= large.x1 + 1
+                   and any(left + 1 < edge < right - 1 for edge in (small.x0, small.x1))
+                   for left, top, right, bottom, word, *_ in words):
+                discarded.add(index)
+                break
+    return [box for i, box in enumerate(boxes) if i not in discarded]
 
 
 def restore_citation_links(original, translated, page_map=None, *, dual=False,
@@ -236,7 +450,7 @@ def restore_citation(src, dest, existing, link, columns, page_map, placement, tr
     return True
 
 
-def install_layout_runtime():
+def install_layout_runtime(spellings=None):
     from babeldoc.rust_layout_service import LayoutService
     from pdf_diagnostics import trace
 
@@ -248,6 +462,9 @@ def install_layout_runtime():
 
     def begin(self, inputs):
         self._dich_page_numbers = [item[0] for item in inputs]
+        if spellings is not None:
+            spellings.clear()
+            spellings.update(script_spellings(self.pdf[i].get_text() for i in self._dich_page_numbers))
         return original_begin(self, inputs)
 
     def next_page(self):
@@ -258,16 +475,17 @@ def install_layout_runtime():
         page = self.pdf[self._dich_page_numbers[index]]
         if page.rotation:
             return result
+        boxes = intact_prose_boxes(page, boxes)
         lines = list(line_rows(page))
         items = list(list_item_boxes(lines))
-        equations = list(numbered_equations(page))
+        equations = list(protected_equations(page))
         token_blocks = [
             pymupdf.Rect(block[:4])
             for block in page.get_text("blocks", flags=pymupdf.TEXTFLAGS_TEXT)
             if len(block) > 4 and MATH_TOKEN.search(block[4])
         ]
         if not (token_blocks or items or equations):
-            return result
+            return index, size, boxes
 
         # Give each source item its own paragraph ID before Rust discards
         # embedded newlines in translated strings.

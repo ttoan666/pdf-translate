@@ -148,3 +148,21 @@ value function,hàm giá trị,vi
 action space,không gian hành động,vi
 state space,không gian trạng thái,vi
 underactuated bipedal robot,robot hai chân thiếu dẫn động,vi
+linear algebra,đại số tuyến tính,vi
+linear system,hệ tuyến tính,vi
+linear systems,hệ tuyến tính,vi
+inverse matrix,ma trận nghịch đảo,vi
+identity matrix,ma trận đơn vị,vi
+matrix multiplication,phép nhân ma trận,vi
+eigenvalue,trị riêng,vi
+eigenvector,vectơ riêng,vi
+moving average,trung bình trượt,vi
+sampling interval,chu kỳ lấy mẫu,vi
+signal processing,xử lý tín hiệu,vi
+sampling frequency,tần số lấy mẫu,vi
+sampling rate,tốc độ lấy mẫu,vi
+sample rate,tốc độ lấy mẫu,vi
+sliding window,cửa sổ trượt,vi
+window size,kích thước cửa sổ,vi
+sensor,cảm biến,vi
+teal,xanh ngọc,vi

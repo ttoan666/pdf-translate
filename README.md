@@ -13,4 +13,10 @@ Dịch tài liệu sang tiếng Việt hoặc ngôn ngữ được model hỗ tr
 
 PDF **Fast** là chế độ mặc định. PDF **Deep** dùng thêm OCR hoặc model hỗ trợ ảnh để đọc bố cục và công thức. Cả PDF và EPUB có thể dùng nguồn đám mây. Khi chọn API đám mây, nội dung cần dịch được gửi đến nhà cung cấp đã chọn.
 
+### PDF nhiều công thức hoặc chia hai cột
+
+Chạy thử vài trang có phương trình dài và hình minh họa. Fast giữ bố cục gốc, đo lại các dòng tràn lề và chỉ tách dòng chồng nhau khi còn chỗ trống. Deep dàn lại trang, có thể trải một phương trình rộng qua hai cột hoặc xuống dòng giữa các hạng tử. [Cách chọn chế độ và đối chiếu bản dịch](HUONG_DAN_SU_DUNG.md#kiểm-tra-bản-dịch-pdf).
+
+Nếu phát hiện lỗi mà không thể sửa an toàn, ứng dụng có thể giữ lại một phần hoặc cả trang gốc. Hãy xem cảnh báo **Kiểm tra … trang** sau khi xuất. Báo cáo tự động không xác nhận mọi ký hiệu OCR đã được nhận dạng đúng.
+
 **AI cục bộ qua Ollama đang thử nghiệm.** Khả năng chạy, tốc độ và dung lượng cần thiết tùy model, RAM, CPU/GPU và dung lượng trống của máy. Ollama hỗ trợ PDF và EPUB trên macOS, và EPUB trên Ubuntu hoặc WSL2. Xem [cách chọn model và dịch thử một tệp nhỏ](HUONG_DAN_CAI_DAT.md#dùng-ollama-cục-bộ).

@@ -200,7 +200,7 @@ class DeepPDFTests(unittest.TestCase):
 
     def test_detects_missing_equations_corrupt_table_and_raw_macros(self):
         self.assertEqual(parser_choice({}), ("vision", None))
-        with patch("pdf_deep_worker.numbered_equations", return_value=[("(7)", None), ("(15)", None)]):
+        with patch("pdf_deep_worker.protected_equations", return_value=[("(7)", None), ("(15)", None)]):
             self.assertEqual(missing_marker_equations(None, r"$$x\tag{7}$$"), {"15"})
         self.assertFalse(has_marker_math_table("| Tên | Giá trị |\n| --- | --- |\n| A | 42 |"))
         self.assertFalse(has_marker_math_table(r"| Biến | Giá trị |" + "\n| --- | --- |\n" + r"| $\mu$ | 42 |"
@@ -312,7 +312,8 @@ with (directory / (Path(args[0]).stem + ".md")).open("w") as output:
         self.assertNotIn(r"\begin{", protected.markdown)
         self.assertNotIn("print(1)", protected.markdown)
         self.assertNotIn(FIGURE, protected.markdown)
-        self.assertIn("$x_1$", protected.markdown)
+        self.assertNotIn("$x_1$", protected.markdown)
+        self.assertIn("[[MATH_BLOCK_001]]", protected.markdown)
         self.assertEqual(protected.restore(protected.markdown), doc_text)
         self.assertIsNone(protected.restore(protected.markdown.replace("[[MATH_BLOCK_002]]", "[[MATH_BLOCK_001]]")))
         with ExitStack() as stack:
@@ -493,8 +494,8 @@ with (directory / (Path(args[0]).stem + ".md")).open("w") as output:
                         heading = "bad" if "480 ×" in text else "good"
                         return 200, f"# {heading}\n\n{EN}\n\n{MATH}\n\n{FIGURE}"
                     if kind == "qa":
-                        return 200, valid if repair else f"{VI}\n\n$x\n\n{MATH.splitlines()[-1]}\n\n{FIGURE}"
-                    return 200, f"{EN}\n\n$x\n\n{MATH.splitlines()[-1]}\n\n{FIGURE}" if "# bad" in text else valid
+                        return 200, valid if repair else f"{VI}\n\n$x\n\n{MATH}\n\n{FIGURE}"
+                    return 200, f"{EN}\n\n$x\n\n{MATH}\n\n{FIGURE}" if "# bad" in text else valid
 
                 with TemporaryDirectory() as temporary, mock_api(respond) as (port, calls):
                     root = Path(temporary)
@@ -512,7 +513,56 @@ with (directory / (Path(args[0]).stem + ".md")).open("w") as output:
                         self.assertIn("unbalanced_latex", qa_calls[0][2])
                     self.assertEqual([p["deep_qa"]["vision_attempts"] for p in report["pages"]], [0, expected])
                     self.assertEqual(report["pages_to_review"], [] if repair else [2])
+                    self.assertEqual(done["pages_to_review"], [] if repair else [2])
+                    self.assertEqual(done["source_retained_pages"], [] if repair else [2])
                     self.assertNotIn("quality_review", done)
+
+    def test_broken_tokens_retain_just_one_page_and_warn_on_reopen(self):
+        def respond(kind, text, calls):
+            if kind == "parse":
+                heading = "second" if "480 ×" in text else "first"
+                return 200, f"# {heading}\n\n{EN}\n\n{MATH}\n\n{FIGURE}"
+            if "# second" in text:
+                return 200, f"{VI}\n\n{FIGURE}"
+            return 200, f"{VI}\n\n{MATH}\n\n{FIGURE}"
+
+        with TemporaryDirectory() as temporary, mock_api(respond) as (port, calls):
+            root = Path(temporary)
+            source = create_book(root, port)
+            for cached in (False, True):
+                proc, events = run_batch(root, source, "mono", ("--pdf-engine", "deep"))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                done = next(e for e in events if e["event"] == "done")
+                self.assertEqual(done["reused"], cached)
+                self.assertEqual(done["pages_to_review"], [2])
+                self.assertEqual(done["source_retained_pages"], [2])
+                self.assertEqual(sum(call[0] == "translate" for call in calls), 3)
+                with pymupdf.open(done["primary_file"]) as pdf:
+                    self.assertIn(VI, pdf[0].get_text())
+                    self.assertIn(EN, pdf[1].get_text())
+                    self.assertNotIn("_BLOCK_", pdf[1].get_text())
+
+    def test_unrepaired_numbers_and_citations_do_not_reach_reader(self):
+        def respond(kind, text, calls):
+            if kind == "parse":
+                heading = "first" if "440 ×" in text else "second"
+                return 200, f"# {heading}\n\n{EN} Use 42 samples.\n\n{MATH}\n\n{FIGURE}"
+            wrong = VI + " Dùng 24 mẫu." if "# first" in text else VI.replace("[1]", "[9]") + " Dùng 42 mẫu."
+            return 200, f"{wrong}\n\n{MATH}\n\n{FIGURE}"
+
+        with TemporaryDirectory() as temporary, mock_api(respond) as (port, calls):
+            root = Path(temporary)
+            source = create_book(root, port, options="max_qa_retries = 1\n")
+            proc, events = run_batch(root, source, "mono", ("--pdf-engine", "deep"))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            done = next(e for e in events if e["event"] == "done")
+            self.assertEqual(done["source_retained_pages"], [1, 2])
+            self.assertEqual(sum(call[0] == "qa" for call in calls), 2)
+            report = json.loads((Path(done["path"]) / ".work" / "quality-mono.json").read_text())
+            with pymupdf.open(done["primary_file"]) as pdf:
+                for i, reason in enumerate(["changed_number", "changed_citation"]):
+                    self.assertIn(reason, report["pages"][i]["deep_qa"]["issues"])
+                    self.assertEqual(pdf[i].get_text().strip(), EN)
 
     def test_provider_switch_does_not_reset_page_qa_budget(self):
         def respond(kind, text, calls):

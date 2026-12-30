@@ -12,7 +12,7 @@ import time
 import unicodedata
 
 from engine_runtime import ApiFailure, RequestGate, fault_fields, is_code_listing, worker_event
-from pdf_layout_runtime import CITATION, COMPOUND_ACRONYM, MATH_TOKEN
+from pdf_layout_runtime import CITATION, COMPOUND_ACRONYM, INDEXED_NAME, MATH_TOKEN, measurements, numeric_values
 from pdf_diagnostics import append_record, segment_issue, segment_result, trace
 from translation_quality import language_issue
 
@@ -24,10 +24,24 @@ INPUT_MARKER = "## Here is the input:"
 SINGLE_MARKER = "Now translate the following text:\n\n"
 PLAIN_MARKER = "NO notes. Input:\n\n"
 FORMULA_TOKEN = re.compile(r"\{v\d+\}")
+ORDERED_TOKENS = re.compile(rf"{FORMULA_TOKEN.pattern}|{MATH_TOKEN.pattern}")
+SPLIT_VARIABLE = r"(?<![\w°])(?:[B-HJ-Zb-hj-zΑ-Ωα-ω]|[A-Za-zΑ-Ωα-ω]\d{1,4})[ \t]+\{v\d+\}"
+LOCAL_TOKEN = re.compile(r"ZXQTERM\d+QXZ|MATH\d{3,}", re.I)
+# BabelDOC can encode the underscore in {{NODE_ID}} or operators in E=mc^2
+# as nested formula tokens. Checking the inner token counts alone loses braces.
+TECHNICAL_LITERAL = re.compile(
+    r"\{\{(?:[^{}]|\{v\d+\})+\}\}|(?<!\w)[A-Za-z](?:\{v\d+\}[A-Za-z0-9]{0,3}){2,}(?!\w)"
+    # In "n {v1}samples", the marker can stand for the entire "= 3 " suffix.
+    # Moving a translated noun between the variable and marker breaks the equation.
+    rf"|{SPLIT_VARIABLE}"
+    r"|(?<!\w)[A-Za-zΑ-Ωα-ω][₀-₉⁰¹²³⁴-⁹0-9]{0,4}\s*[=≤≥≈≠]\s*[+−-]?"
+    r"(?:\d+(?:[.,]\d+)?|[A-Za-zΑ-Ωα-ω]{1,2}(?:\^\d+|[²³])?)(?!\w)"
+)
+LEADING_MARKERS = re.compile(r"^(?:\{v\d+\}[ \t]*)+(?=[^\W\d_]{2,})")
 FORMULA_WORD = re.compile(r"[A-Za-zΑ-Ωα-ω]+")
 PROSE_CONNECTOR = re.compile(r"(?:\b(?:and|or|with|where|in|of|as|by|is|are|to)\b\s*)+", re.I)
-VI_PROMPT_VERSION = "v7-academic-control-captions"
-FORMULA_SCHEMA = "validated-formula-v3"
+VI_PROMPT_VERSION = "v9-indexed-formulas"
+FORMULA_SCHEMA = "validated-formula-v5"
 STYLE_TAG = re.compile(r"</style>|<style\s+id=[\x27\x22]?(\d+)[\x27\x22]?>")
 TECHNICAL_VIETNAMESE = (
     "Write very concise, natural academic Vietnamese for an IT, AI or engineering textbook, "
@@ -45,7 +59,7 @@ TECHNICAL_VIETNAMESE = (
     "AND gate → cổng AND; OR gate → cổng OR. Use concise cell and figure labels. "
     "Use the authors’ notation and the terminology of the discipline, including reinforcement learning, control, "
     "statistics and robotics. Preserve compound acronyms (CLF-CBF, CLF-QP), variables, equation numbers, "
-    "numeric citations (including lists and ranges), and every formula marker in the clause it describes. "
+    "numeric citations (including lists and ranges), and every formula marker in its original order and clause. "
     "Translate figure captions as concise prose, using Hình for Fig. or Figure and retaining the original number. "
     "Translate 100% of prose into Vietnamese, including fragments before and after each equation: "
     "'where {v0} is' means 'trong đó {v0} là', and 'with {v0} defined in (3)' means 'với {v0} được định nghĩa trong (3)'. "
@@ -57,6 +71,25 @@ TECHNICAL_VIETNAMESE = (
 def ensure_newline_spacing(text: str) -> str:
     """Keep a space before \\n so merged list items don't collapse like 'học.2)'."""
     return re.sub(r"(?<!\s)\n", " \n", unicodedata.normalize("NFC", text))
+
+
+def numeric_literals(text):
+    # A numeric reference list may legitimately gain or lose spaces. Treat it
+    # separately, and never count the IDs inside BabelDOC formula/style tokens.
+    plain = CITATION.sub(" ", STYLE_TAG.sub(" ", FORMULA_TOKEN.sub(" ", MATH_TOKEN.sub(" ", text))))
+    return numeric_values(plain)
+
+
+def same_formula_sequence(source, response):
+    before, after = ORDERED_TOKENS.findall(source), ORDERED_TOKENS.findall(response)
+    if before == after:
+        return True
+    # Two coordinated references may switch places in a translated noun
+    # phrase. Do not extend that exception to operators, clauses or lists.
+    if len(before) != 2 or before != after[::-1]:
+        return False
+    return all(re.fullmatch(r"\s*(?:and|và|&)\s*", ORDERED_TOKENS.split(t)[1], re.I)
+               for t in (source, response))
 
 
 def check_segment(source, response, lang_in=None, lang_out=None):
@@ -75,8 +108,8 @@ def check_segment(source, response, lang_in=None, lang_out=None):
     for identifier in styles:
         balance += 1 if identifier else -1
         valid &= balance >= 0
-    if (Counter(MATH_TOKEN.findall(response)) != Counter(expected)
-            or Counter(FORMULA_TOKEN.findall(response)) != Counter(FORMULA_TOKEN.findall(source))
+    if (not same_formula_sequence(source, response)
+            or TECHNICAL_LITERAL.findall(response) != TECHNICAL_LITERAL.findall(source)
             or not valid or balance or Counter(styles) != Counter(STYLE_TAG.findall(source))):
         return response, "invalid_placeholders"
     source_citations = Counter(re.sub(r"\s+", "", item) for item in CITATION.findall(source))
@@ -85,6 +118,10 @@ def check_segment(source, response, lang_in=None, lang_out=None):
         return response, "changed_citation"
     if Counter(COMPOUND_ACRONYM.findall(source)) - Counter(COMPOUND_ACRONYM.findall(response)):
         return response, "changed_acronym"
+    if numeric_literals(source) != numeric_literals(response):
+        return response, "changed_number"
+    if measurements(source) != measurements(response):
+        return response, "changed_measurement"
     error = None if keep_pdf_literal(source) else language_issue(source, response, lang_in, lang_out)
     return ensure_newline_spacing(response), error
 
@@ -255,7 +292,7 @@ def audited_pdf_request(prompt, request):
             repair = ("Repair one segment. Return only its translated prose, with no JSON or commentary. "
                       f"Previous validation failed with: {errors[key]}. "
                       "Translate all prose, including English fragments next to equations. "
-                      "Preserve every formula token, style delimiter, numeric citation and compound acronym.\n\n")
+                      "Preserve every formula token, style delimiter, number, numeric citation and compound acronym.\n\n")
             text, error = check_segment(source, request(language_rules + "\n\n" + repair + SINGLE_MARKER + source))
             if error:
                 errors[key] = error
@@ -292,7 +329,32 @@ def audited_pdf_request(prompt, request):
     return request(prompt), False
 
 
-def install_pdf_literal_protection():
+def render_script_forms(source, response, spellings):
+    """Reinstate subscripts after validation, keeping cached translations document independent."""
+    if not spellings or not isinstance(response, str):
+        return response
+
+    def restore(raw, translated):
+        before = Counter(INDEXED_NAME.findall(raw))
+        after = Counter(INDEXED_NAME.findall(translated))
+        matched = {word: spellings[word] for word in before
+                   if word in spellings and before[word] == after[word]}
+        return INDEXED_NAME.sub(lambda m: matched.get(m[0], m[0]), translated)
+
+    _, marker, payload = source.rpartition(INPUT_MARKER)
+    if not marker:
+        return restore(source, response)
+    try:
+        entries = {e["id"]: e["input"] for e in json.loads(payload)}
+        results = json.loads(response)
+        for item in results:
+            item["output"] = restore(entries[item["id"]], item["output"])
+        return json.dumps(results, ensure_ascii=False)
+    except (ValueError, KeyError, TypeError):
+        return response
+
+
+def install_pdf_literal_protection(spellings=None):
     from pdf2zh_next.translator.base_translator import BaseTranslator
 
     original_translate = BaseTranslator.translate
@@ -330,7 +392,8 @@ def install_pdf_literal_protection():
             segment_issue(error, None, text)
             segment_result("unresolved", None, text, None)
             return text, False
-        return cached(self, "QA:text:" + text, text, classify, ignore_cache)
+        result = cached(self, "QA:text:" + text, text, classify, ignore_cache)
+        return render_script_forms(text, result, spellings)
 
     @wraps(original_llm_translate)
     def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
@@ -350,6 +413,7 @@ def install_pdf_literal_protection():
             return original_llm_translate(self, text, ignore_cache, rate_limit_params)
         result = cached(self, "QA:llm:" + text, text,
                         lambda hit: audited_pdf_request(text, hit or request), ignore_cache)
+        result = render_script_forms(text, result, spellings)
         trace("restored_response", prompt=text, response=result or "")
         return result
 
@@ -403,7 +467,34 @@ def translation_request(text, glossary, lang_in="en", lang_out="vi"):
     # TranslateGemma accepts a single translation turn. Carry exact glossary terms
     # through the turn as identifiers, then restore the desired target terms.
     terms = {source.casefold(): target for source, target in glossary if source and target}
+    src_code = (lang_in or "en").strip().lower()
+    tgt_code = (lang_out or "vi").strip().lower()
+    if src_code == "en" and tgt_code == "vi" and re.search(r"\b(?:matrix|matrices|eigenvalues?)\b", text, re.I):
+        terms.setdefault("determinant", "định thức")
     protected = {}
+    original = re.sub(r"\s+", "", text).upper()
+
+    def marker(value, *, math=False):
+        index = len(protected)
+        while True:
+            mark = f"MATH{index+1:03d}" if math else f"ZXQTERM{index}QXZ"
+            if mark not in original and mark not in protected:
+                break
+            index += 1
+        protected[mark] = value
+        return mark
+
+    # A leading reference can be glued to the first word during extraction.
+    # Keep it outside the local model's input and reattach it at the same edge.
+    text = LEADING_MARKERS.sub("", text)
+
+    def isolate(match):
+        gap = " " if match.string[match.end():match.end()+1].isalpha() else ""
+        # TranslateGemma may drop a long glossary marker before the counted
+        # noun. Use a compact identifier for a variable and its operator.
+        return marker(match[0], math=bool(re.fullmatch(SPLIT_VARIABLE, match[0]))) + gap
+
+    text = TECHNICAL_LITERAL.sub(isolate, text)
     if terms:
         tokens = "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
         pattern = re.compile(r"(?<!\w)(?:" + tokens + r")(?!\w)", re.IGNORECASE)
@@ -412,16 +503,10 @@ def translation_request(text, glossary, lang_in="en", lang_out="vi"):
             target = terms.get(match[0].casefold())
             if target is None:
                 return match[0]
-            mark = f"ZXQTERM{len(protected)}QXZ"
-            while mark in text:
-                mark += "X"
-            protected[mark] = target
-            return mark
+            return marker(target)
 
         text = "".join(part if PLACEHOLDERS.fullmatch(part) else pattern.sub(protect, part)
                        for part in re.split(f"({PLACEHOLDERS.pattern})", text))
-    src_code = (lang_in or "en").strip().lower()
-    tgt_code = (lang_out or "vi").strip().lower()
     if src_code == "en" and tgt_code == "vi":
         return (
             "You are a professional English (en) to Vietnamese (vi) translator. "
@@ -443,6 +528,37 @@ def translation_request(text, glossary, lang_in="en", lang_out="vi"):
         + f"Please translate the following text into {tgt_label}:\n\n\n" + text,
         protected,
     )
+
+
+def restore_local_terms(text, output, protected):
+    # Missing glossary terms and damaged identifiers must go through the
+    # regular retry/fallback path. Never strip and silently accept them.
+    for mark, target in protected.items():
+        pattern = r"\s*".join(map(re.escape, mark))
+        if mark.startswith("MATH"):
+            pattern += r"(?!\d)"
+
+        def restore(match):
+            prefix = match.string[:match.start()].rstrip()
+            if (target.islower() and (" " in target or target.isalpha() and not target.isascii())
+                    and not TECHNICAL_LITERAL.fullmatch(target)):
+                if text.isupper() and re.sub(LOCAL_TOKEN, "", output).isupper():
+                    return target.upper()
+                if not prefix or prefix.endswith((".", "?", "!")):
+                    return target[:1].upper() + target[1:]
+            return target
+
+        output, count = re.subn(pattern, restore, output, flags=re.IGNORECASE)
+        if count != 1:
+            return ""
+    def tokens(value):
+        return Counter(LOCAL_TOKEN.findall(re.sub(r"\s+", "", value).upper()))
+
+    if tokens(output) != tokens(text):
+        return ""
+    if prefix := LEADING_MARKERS.match(text):
+        output = prefix[0].rstrip() + " " + output
+    return normalize_placeholders(text, output)
 
 
 def classify_api_error(status, body):
@@ -638,12 +754,7 @@ def install_api_monitor():
                 output = response.choices[0].message.content.strip()
                 if not output:
                     report("content")
-                for mark, target in protected.items():
-                    output = re.sub(re.escape(mark), lambda _: target, output, flags=re.IGNORECASE)
-                # Strip any residual marker wrapper rather than crashing an entire chapter.
-                output = re.sub(r"ZXQTERM\d+X*QXZ", "", output, flags=re.IGNORECASE)
-                output = normalize_placeholders(text, output)
-                return output
+                return restore_local_terms(text, output, protected)
 
             try:
                 result = adapt_segments(prompt, translate)
@@ -660,7 +771,7 @@ def install_api_monitor():
             return response
 
         if kind == "ollama":
-            self.add_cache_impact_parameters("adapter", "ollama-2")
+            self.add_cache_impact_parameters("adapter", "ollama-3")
             completions.create = adapt
         else:
             completions.create = create
@@ -737,8 +848,10 @@ async def translate_with_events(settings, ignore_error=False):
 if __name__ in ("__main__", "__mp_main__"):
     from pdf_layout_runtime import install_layout_runtime
 
-    install_layout_runtime()
-    install_pdf_literal_protection()
+    # Each worker owns one chapter. Never infer scripts from a different PDF.
+    spellings = {}
+    install_layout_runtime(spellings)
+    install_pdf_literal_protection(spellings)
     install_api_monitor()
 
 if __name__ == "__main__":

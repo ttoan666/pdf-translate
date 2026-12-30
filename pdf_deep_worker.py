@@ -23,22 +23,21 @@ from playwright.sync_api import Error as ChromiumError
 import pymupdf
 
 from engine_runtime import ApiFailure, RequestGate, WorkStopped, fault_fields, worker_event
-from pdf_deep_render import CODE as FENCED_CODE, DISPLAY, FIGURE, INLINE_CODE, MARKDOWN, MATH, ChromiumRenderer
-from pdf_deep_render import RENDER_STYLE_ID, localize_math_connectives, normalize_math_delimiters
-from pdf_layout_runtime import COMPOUND_ACRONYM, figure_boxes, numbered_equations
+from pdf_deep_render import CODE as FENCED_CODE, DISPLAY, FIGURE, INLINE_CODE, MARKDOWN, MATH, TOKENS, ChromiumRenderer
+from pdf_deep_render import RENDER_STYLE_ID, PageLayoutError, localize_math_connectives, normalize_math_delimiters
+from pdf_layout_runtime import COMPOUND_ACRONYM, figure_boxes, measurements, numeric_values, protected_equations
 from pdf_quality import RAW_LATEX, columns, inspect_reflow, rendered_math_issues
 from translation_quality import CONNECTIVES, language_issue, normalize
 
 CACHE_VERSION = 1
 VISION_VERSION = 2
-RENDER_VERSION = 8
+RENDER_VERSION = 9
 MARKER_CACHE_VERSION = 1
 TRANSLATION_VERSION = 4
 HTTP_RETRY_STATUSES = {429, 502, 503, 504}
 HTTP_RETRY_DELAYS = (0.5, 1.0)
 HTTP_MAX_RETRY_AFTER = 5.0
 CODE = re.compile(rf"{FENCED_CODE}|{INLINE_CODE}")
-HARD_TOKENS = re.compile(rf"(?P<code>{FENCED_CODE})|(?P<math>{DISPLAY})|(?P<figure>{FIGURE.pattern})")
 PLACEHOLDER = re.compile(r"\[\[(?:CODE|MATH|FIGURE)_BLOCK_\d+\]\]")
 ACRONYM = re.compile(rf"{COMPOUND_ACRONYM.pattern}|\b[A-Z][A-Z0-9]+\b")
 PROTECTED = re.compile(rf"(?P<math>{MATH})|(?P<figure>{FIGURE.pattern})"
@@ -51,10 +50,12 @@ VI_QUANTIFIERS = {
     r"\forall": re.compile(r"\b(?:với mọi|đối với mọi|cho mọi|mọi|tất cả)\b", re.I),
     r"\exists": re.compile(r"\b(?:tồn tại|có ít nhất một)\b", re.I),
 }
-LOCAL_QA_ISSUES = {"math_render_failed", "small_font", "excessive_shrink",
+LOCAL_QA_ISSUES = {"math_render_failed", "small_font", "excessive_shrink", "missing_equation_number",
                    "reflow_extended_page", "page_geometry", "text_overflow", "invalid_glyph"}
 SOURCE_PAGE_FALLBACK = {"empty_page", "unbalanced_latex", "raw_latex_leak", "raw_html_leak",
-                        "math_render_failed", "missing_or_invalid_figures"}
+                        "math_render_failed", "missing_or_invalid_figures", "changed_math",
+                        "missing_equation_number", "changed_code", "placeholder_leaked", "text_overflow",
+                        "changed_number", "changed_measurement", "changed_citation", "page_geometry"}
 RAW_HTML = re.compile(r"<!--[\s\S]*?-->|</?(?:a|b|i|em|strong|h[1-6]|div|span|table|thead|tbody|"
                       r"tr|td|th|img|math|p|br|section|figure|pre|code|ul|ol|li|sup|sub)\b[^>]*>", re.I)
 TABLE_MATH = re.compile(r"\\[A-Za-z]+|[=≤≥∑∂ηεΔμ…⋮⋯⋱˙]|(?<!\w)[A-Za-z]+_[\w{]+|(?<!\w)I\s*m(?!\w)")
@@ -180,7 +181,8 @@ def read_or_create(path, create):
     if path.is_file():
         return path.read_text(encoding="utf-8")
     value = create()
-    atomic_write(path, value)
+    if value is not None:
+        atomic_write(path, value)
     return value
 
 
@@ -289,6 +291,10 @@ def layer_one(source, target, figures, rendered, lang_in, lang_out, *, source_pa
     if not target.strip() or rendered.get_pixmap(matrix=pymupdf.Matrix(.5, .5)).is_unicolor:
         issues.append("empty_page")
     source_prose, target_prose = prose(source), prose(target)
+    if numeric_values(source_prose) != numeric_values(target_prose):
+        issues.append("changed_number")
+    if measurements(source_prose) != measurements(target_prose):
+        issues.append("changed_measurement")
     language = language_issue(source_prose, target_prose, lang_in, lang_out) if normalize(source_prose) else None
     if language:
         issues.append(language)
@@ -302,8 +308,25 @@ def layer_one(source, target, figures, rendered, lang_in, lang_out, *, source_pa
     source_tokens = list(PROTECTED.finditer(CODE.sub(" ", source)))
     target_markdown = CODE.sub(" ", target)
     target_tokens = list(PROTECTED.finditer(target_markdown))
-    expected_math = Counter(canonical_math(match[0]) for match in source_tokens if match.lastgroup == "math")
-    actual_math = Counter(canonical_math(match[0]) for match in target_tokens if match.lastgroup == "math")
+
+    def expressions(tokens):
+        # Legacy translations can move inline notation within a phrase (e.g.,
+        # "an m by n matrix A"). Check the boundaries and order of displays
+        # without rejecting those grammatical changes in existing books.
+        displays, inline, all_math = [], Counter(), Counter()
+        for m in tokens:
+            if m.lastgroup != "math":
+                continue
+            expr = canonical_math(m[0])
+            all_math[expr] += 1
+            if m[0].startswith("$$"):
+                displays.append(expr)
+            else:
+                inline[len(displays), expr] += 1
+        return displays, inline, all_math
+
+    displays, inline, expected_math = expressions(source_tokens)
+    rendered_displays, rendered_inline, actual_math = expressions(target_tokens)
     without_math = PROTECTED.sub(" ", target_markdown)
     if re.search(r"(?<!\\)\$", without_math):
         issues.append("unbalanced_latex")
@@ -311,8 +334,14 @@ def layer_one(source, target, figures, rendered, lang_in, lang_out, *, source_pa
         issues.append("raw_latex_leak")
     if RAW_HTML.search(without_math):
         issues.append("raw_html_leak")
-    if changed_math(expected_math, actual_math, target_markdown, target_tokens, lang_out):
+    if (displays != rendered_displays or (expected_math == actual_math and inline != rendered_inline)
+            or changed_math(expected_math, actual_math, target_markdown, target_tokens, lang_out)):
         issues.append("changed_math")
+    if (PLACEHOLDER.findall(source) != PLACEHOLDER.findall(target)
+            or re.search(r"DICHRENDER[0-9A-F]{64}\d+END", "".join(rendered.get_text().split()))):
+        issues.append("placeholder_leaked")
+    if [m[0] for m in CODE.finditer(source)] != [m[0] for m in CODE.finditer(target)]:
+        issues.append("changed_code")
     expected_citations = Counter(re.sub(r"\s+", "", m[0]) for m in source_tokens if m.lastgroup == "citation")
     actual_citations = Counter(re.sub(r"\s+", "", m[0]) for m in target_tokens if m.lastgroup == "citation")
     if expected_citations != actual_citations:
@@ -409,30 +438,42 @@ class ProtectedMarkdown:
 
     def __init__(self, markdown):
         self.fragments = {}
-        self.markdown = HARD_TOKENS.sub(self.replace, normalize_math_delimiters(markdown))
+        normalized = normalize_math_delimiters(markdown)
+        self.literals = set(PLACEHOLDER.findall(normalized))
+        self.markdown = TOKENS.sub(self.replace, normalized)
+        self.sequence = PLACEHOLDER.findall(self.markdown)
 
     def replace(self, match):
-        key = f"[[{match.lastgroup.upper()}_BLOCK_{len(self.fragments) + 1:03d}]]"
+        index = len(self.fragments) + 1
+        key = f"[[{match.lastgroup.upper()}_BLOCK_{index:03d}]]"
+        while key in self.literals or key in self.fragments:
+            index += 1
+            key = f"[[{match.lastgroup.upper()}_BLOCK_{index:03d}]]"
         self.fragments[key] = match[0]
         return key
 
     def restore(self, response):
         response = normalize_math_delimiters(response)
-        if list(PLACEHOLDER.findall(response)) != list(self.fragments) or HARD_TOKENS.search(response):
+        if PLACEHOLDER.findall(response) != self.sequence or TOKENS.search(response):
             return None
-        return PLACEHOLDER.sub(lambda match: self.fragments[match[0]], response)
+        return PLACEHOLDER.sub(lambda match: self.fragments.get(match[0], match[0]), response)
 
     def repair_draft(self, markdown):
+        # Older checkpoints may contain unprotected or modified inline math.
+        # Never shift a placeholder to a different expression in a QA prompt.
+        if [m[0] for m in TOKENS.finditer(markdown)] != list(self.fragments.values()):
+            return self.markdown
         keys = iter(self.fragments)
-        return HARD_TOKENS.sub(lambda match: next(keys), markdown)
+        return TOKENS.sub(lambda match: next(keys), markdown)
 
 
 def missing_marker_equations(page, markdown):
     # Equation numbers on the actual PDF reveal missed display blocks without reinterpreting LaTeX.
-    numbered = {label.strip("()") for label, _ in numbered_equations(page)}
-    plain_labels = {label.strip() for _, label in EQUATION_TAG.findall(markdown)}
-    for expression in re.findall(DISPLAY, markdown):
-        label = re.search(r"\(\s*((?:\d\s*){1,4}[a-z]?)\)\s*\}?\s*\$\$$", expression)
+    numbered = {label.strip("()") for label, _ in protected_equations(page) if label}
+    plain_labels = set()
+    for expression in re.findall(DISPLAY, CODE.sub(" ", markdown)):
+        plain_labels.update(label.strip().strip("()") for _, label in EQUATION_TAG.findall(expression))
+        label = re.search(r"\(\s*((?:\d\s*){1,4}(?:\.\d{1,3})?[a-z]?)\)\s*\}?\s*\$\$$", expression)
         if label:
             plain_labels.add(re.sub(r"\s+", "", label[1]))
     return numbered - plain_labels
@@ -464,10 +505,15 @@ def read_vision_page(reader, path, page, png, figures, labels):
         content = CODE.sub(" ", markdown)
         return bool(markdown.strip()) and Counter(FIGURE.findall(content)) == Counter(figures.keys())
 
+    missing = []
+    best = None
     with suppress(OSError, UnicodeError):
         cached = normalize_math_delimiters(path.read_text(encoding="utf-8"))
         if valid(cached):
-            return cached
+            missing = sorted(missing_marker_equations(page, cached))
+            if not missing:
+                return cached
+            best = cached
     instruction = (
         "Transcribe the page in its original language and reading order as Markdown. "
         "Read full-width blocks in vertical order, including any figure and its caption. "
@@ -482,14 +528,23 @@ def read_vision_page(reader, path, page, png, figures, labels):
     prompt = f"Page size {page.rect.width:g} × {page.rect.height:g} pt. Figure boxes in points:\n{labels}"
     for attempt in range(2):
         repair = " Return a nonempty transcription with each listed figure marker exactly once." if attempt else ""
+        if missing:
+            repair += " Check the omitted numbered displays and include their full LaTeX with tags: " + ", ".join(missing)
         try:
             markdown = normalize_math_delimiters(reader.request(instruction + repair, prompt, [png], allow_empty=True))
         except RequestFailed:
             worker_event("engine_notice", message=f"Trang {page.number + 1}: Vision không đọc được trang.")
             raise
         if valid(markdown):
-            atomic_write(path, markdown)
-            return markdown
+            absent = sorted(missing_marker_equations(page, markdown))
+            if best is None or len(absent) < len(missing):
+                best, missing = markdown, absent
+            if not missing:
+                break
+    if best is not None:
+        if not missing:
+            atomic_write(path, best)
+        return best
     worker_event("engine_notice", message=f"Trang {page.number + 1}: Vision trả Markdown rỗng hoặc thiếu ảnh.")
     raise RequestFailed(ApiFailure("content", cause="invalid_vision_page"))
 
@@ -526,7 +581,8 @@ def translate_pdf(source, output, cache, config, stop, stack):
     rules = (f"Translate all prose and connective phrases from {lang_in} to {lang_out}. Return only Markdown. "
              "No English prose or mixed English-Vietnamese clauses for Vietnamese output. "
              "Copy every [[NAME_BLOCK_NNN]] token exactly once and in the same order. "
-             "Keep inline LaTeX, variables, equation numbers, compound acronyms such as CLF-CBF and "
+             "Leave protected tokens in the clause they describe. Do not create additional math or code. "
+             "Keep every numeric value with its sign and unit. Keep variables, equation numbers, compound acronyms such as CLF-CBF and "
              "CLF-QP, and numeric citations such as [1], [2, 4] and [5–7] in their original form. "
              "Keep personal names and affiliations as printed. "
              "Keep captions as separate paragraphs immediately after their figure markers. "
@@ -567,6 +623,7 @@ def translate_pdf(source, output, cache, config, stop, stack):
                 layout = dict(width=page.rect.width, height=page.rect.height,
                               is_two_column=columns(page) is not None)
                 issues, attempts, math_errors, source_text, missing = [], 0, 0, "", []
+                unverified, retained = [], False
                 page_parser, fallback = parser, None
                 source_path = vision_path
                 qa_budget = None
@@ -608,6 +665,7 @@ def translate_pdf(source, output, cache, config, stop, stack):
                     if page_parser == "vision":
                         vision_path.parent.mkdir(exist_ok=True)
                         source_text = read_vision_page(reader, vision_path, page, png, figures, labels)
+                        unverified = sorted(missing_marker_equations(page, source_text))
                     job = source_path.parent / translation_id
                     job.mkdir(exist_ok=True)
                     qa_budget = source_path.parent.parent / f"qa-{page_parser}-v{TRANSLATION_VERSION}"
@@ -627,16 +685,24 @@ def translate_pdf(source, output, cache, config, stop, stack):
                             value = request_translation(translator, rules + repair, context)
                             if value is not None:
                                 return value
-                        raise RequestFailed(ApiFailure("content", cause="invalid_protected_markdown"))
+                        return None
 
                     final_markdown = job / f"{prefix}.vi.md"
                     has_final_markdown = final_markdown.is_file()
-                    target = normalize_math_delimiters(
-                        final_markdown.read_text(encoding="utf-8") if has_final_markdown else
-                        read_or_create(job / f"{prefix}.draft.md", draft_translation)
-                    )
-                    stage("Typesetting", index, len(original))
-                    for attempt in range(retries + 1):
+                    target = None
+                    if not unverified:
+                        target = (final_markdown.read_text(encoding="utf-8") if has_final_markdown else
+                                  read_or_create(job / f"{prefix}.draft.md", draft_translation))
+                    if target is None:
+                        # Missing source math cannot be repaired by translation. A failed
+                        # token round-trip likewise must not discard the rest of a chapter.
+                        issues = ["missing_equation_number" if unverified else "invalid_protected_markdown"]
+                        retained = True
+                        result.insert_pdf(original, from_page=page.number, to_page=page.number)
+                    else:
+                        target = normalize_math_delimiters(target)
+                        stage("Typesetting", index, len(original))
+                    for attempt in range(0 if retained else retries + 1):
                         if translator.gate.stopped():
                             raise WorkStopped()
                         render_text = localize_math_connectives(target) if lang_out == "vi" else target
@@ -644,8 +710,16 @@ def translate_pdf(source, output, cache, config, stop, stack):
                         pdf_path = job / f"{render_key}.pdf"
                         dom_qa = pdf_path.with_suffix(".json")
                         if not pdf_path.is_file() or not dom_qa.is_file():
-                            data, math_errors = renderer.render(render_text, figures, page.rect,
-                                                                two_columns=layout["is_two_column"])
+                            try:
+                                data, math_errors = renderer.render(render_text, figures, page.rect,
+                                                                    two_columns=layout["is_two_column"])
+                            except PageLayoutError:
+                                # A split print would shift all subsequent pages in a bilingual PDF.
+                                # Keep this source page without hiding other renderer failures.
+                                issues = ["page_geometry"]
+                                retained = True
+                                result.insert_pdf(original, from_page=page.number, to_page=page.number)
+                                break
                             atomic_write(pdf_path, data)
                             atomic_write(dom_qa, json.dumps({"katex_errors": math_errors}))
                         else:
@@ -660,6 +734,7 @@ def translate_pdf(source, output, cache, config, stop, stack):
                                 continue
                             if not needs_repair or attempt == retries or not reserve_qa_attempt(qa_budget, retries):
                                 if SOURCE_PAGE_FALLBACK.intersection(issues):
+                                    retained = True
                                     result.insert_pdf(original, from_page=page.number, to_page=page.number)
                                 else:
                                     result.insert_pdf(candidate)
@@ -673,13 +748,15 @@ def translate_pdf(source, output, cache, config, stop, stack):
                                                         prompt, [png, preview] if preview is not None else ())
                         target = corrected or target
                         atomic_write(revision, target)
-                    atomic_write(final_markdown, target)
+                    if not retained:
+                        atomic_write(final_markdown, target)
                 vision_attempts = (sum(1 for _ in qa_budget.glob("qa-attempt-*"))
                                    if page_parser == "vision" and qa_budget is not None else 0)
                 qa[str(index)] = {"issues": issues, "parser": page_parser, "layout": layout,
                                   "vision_attempts": vision_attempts,
                                   "repair_attempts": attempts, "katex_errors": math_errors,
-                                  "unverified_equation_numbers": [], "needs_review": bool(issues)}
+                                  "unverified_equation_numbers": unverified, "source_retained": retained,
+                                  "needs_review": bool(issues)}
                 if fallback:
                     qa[str(index)].update(fallback_reason=fallback, marker_missing_equation_numbers=missing)
                 records.append({"kind": "result", "source_sha256": fingerprint([index, source_text]),

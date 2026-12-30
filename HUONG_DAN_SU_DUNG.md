@@ -1,6 +1,6 @@
 # Hướng dẫn sử dụng Dịch tài liệu.app (PDF & EPUB)
 
-1. Mở Finder tại `~/pdf-translate/` và nhấp đúp **`Dịch tài liệu.app`**.
+1. Mở thư mục dự án trong Finder và nhấp đúp **`Dịch tài liệu.app`**. Giữ ứng dụng cùng thư mục với các tệp Python và cấu hình.
 2. Chọn 1 trong **2 chế độ miễn phí chính** trên thanh công cụ:
    - **SiliconFlow Free (Đám mây)**: dịch đám mây miễn phí, không cần khóa API (`pool_max_workers = 4`).
    - **Dịch trên Mac (Ollama, đang thử nghiệm)**: dịch cục bộ qua `http://127.0.0.1:11434/v1`. Tốc độ và khả năng nạp model tùy cấu hình máy. Nếu chưa rõ máy có đủ bộ nhớ, chọn `translategemma:4b` rồi bấm **Thử trước** với tệp nhỏ.
@@ -20,6 +20,31 @@
 - Xong chương nào xuất ngay vào `~/pdf-translate/output/<ten_sach>/chapters/` kèm nút **Mở đọc ngay** trên từng dòng chương; khi xong toàn bộ chương sẽ tự động ghép thành `<ten_sach>-vi-full.pdf` (và `<ten_sach>-dual-full.pdf` nếu xuất song ngữ) giữ nguyên mục lục gốc.
 - Bộ lọc bổ sung giữ lại đoạn PDF mà BabelDOC tách riêng và nhận diện được là dòng code hoặc công thức ngắn. Nếu code dính liền văn xuôi trong cùng một đoạn, khả năng phân tách còn tùy bố cục PDF.
 - Với bản dịch mới, đọc `quality-mono.json`, `quality-dual.json` hoặc `quality-both.json` trong thư mục `.work/` của tài liệu để biết trang có cảnh báo hình học hoặc vùng được giữ nội dung nguồn. Báo cáo cũng liệt kê đoạn bị giữ nguyên vì phản hồi dịch không hợp lệ.
+
+## Kiểm tra bản dịch PDF
+
+1. Chọn **Fast** nếu muốn giữ tọa độ của hình, chữ và công thức trên trang gốc. Fast đo bề rộng thật của chữ để dàn lại dòng bị tràn. Với các dòng Noto Serif chồng nhau, ứng dụng kiểm tra khoảng trống quanh ảnh, đường kẻ, liên kết và phương trình trước khi dịch chuyển chữ.
+2. Chọn **Deep** nếu bài báo có nhiều cột, phân số, ma trận hoặc ảnh quét. [Thiết lập Chromium và nguồn đọc trang](HUONG_DAN_CAI_DAT.md#dùng-pdf-deep) trước khi chạy. Deep khóa công thức và mã đã nhận diện trong lúc dịch, kiểm tra số phương trình và đo kích thước sau khi dàn trang. Trang có thể cao hơn bản gốc. Ảnh trang có thể được gửi tới nguồn Vision đã chọn và lần đọc lại có thể phát sinh chi phí.
+3. Chọn xuất song ngữ và thử một đoạn ngắn. Đối chiếu chỉ số trên, chỉ số dưới, dấu âm, số phương trình và các dòng sát hình. Nếu thấy **Kiểm tra … trang**, số trang được tính theo vị trí trong PDF gốc, bắt đầu từ 1, kể cả khi chỉ dịch một khoảng trang. Di chuột lên dòng cảnh báo để xem đủ danh sách.
+4. Trong thư mục kết quả, bấm **⌘⇧.** để hiện thư mục ẩn `.work`. Mở báo cáo `quality-<chế độ>.json`. Trường `pages_to_review` liệt kê trang cần đọc lại. Trong `pages`, xem `before`, `actions`, `after` và `deep_qa.issues` nếu dùng Deep. Trên dòng lệnh, sự kiện `done` có thêm `source_retained_pages` cho biết trang còn vùng hoặc toàn bộ nội dung gốc.
+
+| Dấu hiệu trong báo cáo | Cách đọc |
+| --- | --- |
+| `rewrap_prose`, `separate_lines` | Đã ngắt lại hoặc giãn các dòng qua kiểm tra hình học. |
+| `rewrap_paragraph` | Đã dàn lại đoạn để tránh tách từ, tách số khỏi đơn vị hoặc ngắt giữa biến và dấu bằng. |
+| `index_notation_changed` | Cần đối chiếu chỉ số trên hoặc dưới. Fast khôi phục những dạng Unicode có cách viết duy nhất. Nếu bản gốc dùng cả x2 và x₂, hãy kiểm tra thủ công. |
+| `restore_equation` | Đã đưa công thức gốc trở lại vị trí cũ, kể cả số phương trình nếu nhận diện được. Với `equation_changed`, `missing_strokes` đếm các nét thẳng bị thiếu, chẳng hạn gạch phân số hoặc ngoặc ma trận. |
+| `changed_number`, `changed_measurement`, `changed_citation`, `invalid_placeholders` | Phản hồi làm thay đổi số liệu, đơn vị đo, trích dẫn hoặc ký hiệu bảo vệ. Khi hết lượt sửa mà vẫn còn lỗi, Fast giữ đoạn gốc và Deep giữ trang gốc. |
+| `retain_source_region`, `retain_source_page` | Còn nội dung gốc ở vùng hoặc trang này. Nên thử lại riêng trang bằng chế độ khác. |
+| `missing_equation_number`, `math_render_failed`, `invalid_protected_markdown` | Cần đối chiếu vì thiếu số phương trình, công thức khó hiển thị hoặc model làm hỏng ký hiệu bảo vệ. |
+
+Muốn thử lại trang 2 đến 4 và giữ riêng kết quả mới, chạy lệnh sau từ thư mục dự án đã cài môi trường dòng lệnh. Chọn một tên mới cho `--qa-pass` khi cần tách lần thử. Lệnh dùng nguồn dịch được cấu hình cho chế độ đám mây.
+
+```bash
+.venv/bin/python batch_translate.py --file "./tai-lieu.pdf" --pages 2-4 --qa-pass thu-cong-thuc --pdf-engine fast --output-mode dual --stop ./logs/stop.request
+```
+
+Ứng dụng đối chiếu các đơn vị thường gặp, gồm cả `m/s²`, `kg/m³`, `μV` và `kN`. Việc đổi đơn vị hoặc viết tên đơn vị thành chữ có thể khiến bản dịch bị giữ lại để kiểm tra. Các bộ lọc có thể bỏ sót ký hiệu trong ảnh quét mờ, bảng dày, phông lạ hoặc công thức không đánh số. Trạng thái `PASS` chỉ cho biết những phép kiểm tra đã chạy không phát hiện lỗi.
 
 ## Quản lý Ollama & giải phóng RAM
 

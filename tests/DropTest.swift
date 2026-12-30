@@ -204,7 +204,8 @@ struct DropTest {
                     emit("cancelled" if stop.stat().st_size else "paused", path=str(root), done=0, total=1)
                     raise SystemExit
                 time.sleep(0.02)
-            emit("done", path=str(root), done=1, total=1, quality_review=True)
+            hints = dict(pages_to_review=[3, 7], source_retained_pages=[7]) if engine != "absent" else {}
+            emit("done", path=str(root), done=1, total=1, **hints)
         """#
         try Data(stub.utf8).write(to: work.appendingPathComponent("batch_translate.py"))
         let state = work.appendingPathComponent(".app-state")
@@ -273,6 +274,10 @@ struct DropTest {
         precondition(launches == Array(repeating: "one.PDF deep", count: 7) + ["legacy.pdf fast", "two.epub absent"])
         let completed = controller.jobs[1]
         precondition(completed.canChangePDFEngine && completed.bookDir == work.path)
+        precondition(completed.reviewPages == [3, 7] && completed.retainedPages == [7])
+        let restored = try JSONDecoder().decode([PDFJob].self, from: Data(contentsOf: queue))
+        precondition(restored[1].reviewPages == [3, 7] && restored[1].retainedPages == [7])
+        precondition(restored[2].reviewPages == nil && restored[2].retainedPages == nil)
         controller.applyOptions(
             to: deepID, langIn: "en", langOut: "vi", mode: .mono, pdfEngine: .fast,
             pageRangeSpec: nil, selectedChapterIndices: nil, totalSourcePages: nil, startImmediately: false
@@ -280,6 +285,7 @@ struct DropTest {
         let reconfigured = controller.jobs[1]
         precondition(reconfigured.pdfEngine == .fast && reconfigured.phase == .queued)
         precondition(reconfigured.result == nil && reconfigured.bookDir == nil && reconfigured.done == 0)
+        precondition(reconfigured.reviewPages == nil && reconfigured.retainedPages == nil)
         precondition(worst < 0.2)
         print(String(format: "OK: five pause/resume cycles, queue reopen, cancel and serial launch. Deep stayed pinned, legacy PDF used fast, and EPUB received no engine. Worst Pause handler %.3f ms.", worst * 1000))
     }

@@ -790,6 +790,7 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
             dump_geometry(staged, diagnostics / "native-render.jsonl", include_glyphs=True)
         summary = rendered / "segments.jsonl"
         segments = [json.loads(line) for line in summary.read_text().splitlines()] if summary.is_file() else []
+        fingerprints = {row.pop("target_fingerprint") for row in segments if "target_fingerprint" in row}
         alternating = config["pdf"].get("use_alternating_pages_dual", False)
         translated_first = config["pdf"].get("dual_translate_first", False)
         try:
@@ -802,6 +803,7 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
                 staged = restored / staged.name
             checked = folder / "checked.pdf"
             report = quality_gate(source, staged, checked, stop=stop, source_retained=retained,
+                                  fingerprints=fingerprints,
                                   compare_prose=config["translation"].get("lang_in", "en") == "en"
                                   and config["translation"].get("lang_out", "vi") != "en",
                                   **({"reflow": True} if deep else {}))
@@ -812,10 +814,11 @@ def run_cli(root, source, output, config, provider, mode, glossaries, stop=None,
                 for entry in report:
                     qa = page_qa[str(entry["page"])]
                     entry["deep_qa"] = qa
+                    if qa.get("source_retained"):
+                        entry["actions"].append({"action": "retain_source_page"})
                     if qa["issues"] and entry["status"] == "PASS":
                         entry["status"] = "WARNING"
-            status = quality_status(report, [row for row in segments if row.get("kind") != "result"]
-                                    if deep else segments)
+            status = quality_status(report, [row for row in segments if row.get("kind") != "result"])
             write_receipt(output / "quality.json", {"status": status, "pages": report, "segments": segments,
                                                    **pdf_translation_coverage(report, segments)})
             if diagnostics:
@@ -1521,6 +1524,14 @@ def write_book_qa(book_dir, mode, report):
     write_receipt(book_dir / ".work" / f"quality-{mode}.json", report)
 
 
+def pdf_review_summary(report):
+    """Expose actionable page numbers without copying document text into the queue."""
+    pages = report.get("pages", [])
+    retained = [p["page"] for p in pages if any(
+        action["action"].startswith("retain_source") for action in p.get("actions", []))]
+    return {"pages_to_review": report.get("pages_to_review", []), "source_retained_pages": retained}
+
+
 def translate_epub(root, source, mode, settings, stop, preview=False, route="cloud",
                    lang_in=None, lang_out=None, chapters_spec=None, skip_chapters=None, qa_pass=None):
     from epub_worker import inspect_epub, translate_epub_with_library, valid_epub_file
@@ -2025,10 +2036,12 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
         profile_parts = [6, profile, [(name, sha256(content).hexdigest()) for name, content in glossaries]]
         if pdf_engine == "deep":
             profile_parts.append({"pdf_engine": pdf_engine, "options": config["pdf_deep"]})
-        elif eff_lang_out == "vi":
-            from pdf2zh_worker import VI_PROMPT_VERSION
+        else:
+            from pdf2zh_worker import FORMULA_SCHEMA, VI_PROMPT_VERSION
 
-            profile_parts.append({"vi_prompt": VI_PROMPT_VERSION})
+            profile_parts.append({"formula_schema": FORMULA_SCHEMA})
+            if eff_lang_out == "vi":
+                profile_parts.append({"vi_prompt": VI_PROMPT_VERSION})
         if norm_pages_spec:
             profile_parts.append({"pages": norm_pages_spec})
         if qa_pass:
@@ -2076,7 +2089,8 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
                  book_dir=str(book_dir), chapters=ui_chaps)
             emit("done", done=pages, total=pages, chapters_done=len(plan), chapters_total=len(plan),
                  path=str(book_dir), merged_files=reused_book["files"],
-                 primary_file=str(book_dir / reused_book["files"][0]), reused=True)
+                 primary_file=str(book_dir / reused_book["files"][0]), reused=True,
+                 **pdf_review_summary(read_json(book_dir / ".work" / f"quality-{mode}.json")))
             return
 
         prev_progress = read_json(book_dir / PROGRESS_FILE)
@@ -2351,6 +2365,7 @@ def translate(root, source, mode, settings, stop, preview=False, route="cloud",
         merged_files=merged_files,
         primary_file=str(book_dir / merged_files[0]),
         reused=False,
+        **pdf_review_summary({"pages": qa_pages, **pdf_qa}),
     )
 
 
